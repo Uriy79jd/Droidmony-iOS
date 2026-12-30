@@ -30,3 +30,17 @@ chip_prod, so no app could start; the iPhone build carries everything.
 * `mremap` onto 4 KiB-aligned places inside memory already held: how the C library fills its CFI shadow (`kernel/mem.c`).
 * The highest address on 48-bit Linux hosts (`kernel/port_linux.c`; test only).
 * HarmonyOS' own C library already has a 1 MB default stack: `convert/pack.py` accepts it.
+
+## 2026-12-30: the screen's drivers, and a regression to find first
+
+Added: kernel/msh.c answers Droidmony's display protocol (composer and allocator in drivers/, built by drivers/build.sh with zig and laid into
+vendor/ by firmware/prepare.sh); render_service is set to OpenGL ES (persist.sys.graphic.GpuApitype=0) through Harbor's gpu/ driver, on Linux
+through Mesa (kernel/gpu_linux.c, GL=... in tools/linux-boot.sh). ptrace and bpf answer EPERM.
+
+Not verified: with the larger test tree of this run (system/app/SceneBoard, fonts, resources and more vendor/chip_prod data; sys_prod left out),
+HarmonyOS' init takes a fault of its own right after the INIT_PRE_PARAM_LOAD hooks (just after it reads /proc/cmdline); its crash handler runs and
+the boot detector reboots ("bootfail ... panic"), again and again. The kernel of bf8ddf6 does the same with this tree, so the cause is in the tree,
+not in the new kernel code; the smaller test tree of 2026-12-29 booted. render_service was never reached and no frame was drawn.
+Next: find what init reads there that the smaller tree did not have (HARBOR_WATCH=init shows its calls).
+Also tried: SELinux announced as present (selinuxfs, SELINUX_MAGIC, Droidmony's "access" answers): the parameter service then refused
+parameters ("Forbid to read parameter"); taken out again.

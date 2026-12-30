@@ -26,8 +26,9 @@ PAGE = image.PAGE
 MOST = pack.MOST
 # Folders of the firmware that are only data for hardware an iPhone does not have, or the Android container (anco) which HarmonyOS 7 on a
 # Pura keeps for Android apps and which cannot run here.
-SKIP_PREFIXES = ("/vendor/firmware/", "/vendor/modem/", "/chip_prod/ta/", "/vendor/anco_spec/", "/chip_prod/anco_spec/",
-                 "/chip_prod/etc/graphic/super_cache/")     # tens of thousands of shaders compiled for the phone's Mali GPU, of no use to any other
+SKIP_PREFIXES = ("/vendor/firmware/", "/vendor/modem/", "/chip_prod/ta/", "/vendor/anco_spec/", "/chip_prod/anco_spec/")
+# Folders by name anywhere: shaders compiled for the phone's Mali GPU, tens of thousands of small files, of no use to any other GPU
+SKIP_NAMES = ("super_cache",)
 # Only for trying things on the Linux test machine, which has little room: DROIDMONY_TEST_SKIP="/sys_prod/,/system/app/" leaves those out, and
 # DROIDMONY_TEST_APPS="SceneBoard" keeps those apps of system/app all the same. The iPhone build carries everything.
 SKIP_PREFIXES += tuple(p for p in os.environ.get("DROIDMONY_TEST_SKIP", "").split(",") if p)
@@ -64,6 +65,9 @@ def main():
         for folder, folders, names in os.walk(f"{source}/{part}"):
             folders.sort()
             rel = os.path.relpath(folder, source)
+            if os.path.basename(folder) in SKIP_NAMES:
+                folders[:] = []
+                continue
             if any(f"/{rel}/".startswith(s) for s in SKIP_PREFIXES) and not any(f"/{rel}/".startswith(f"/system/app/{a}/") or f"/{rel}/" == "/system/app/" for a in TEST_APPS):
                 folders[:] = []
                 continue

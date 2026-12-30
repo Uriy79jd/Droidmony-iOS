@@ -698,7 +698,7 @@ void k_stat_file(k_file *f, struct l_stat *s) {
 
 static int64_t put_statfs(uint64_t to, const char *real) {
     struct statvfs v; statvfs(k_root, &v);
-    uint64_t b[15] = { !strncmp(real, "/sys/fs/selinux", 15) ? 0xF97CFF8C : !strncmp(real, "/proc", 5) ? 0x9FA0 : !strncmp(real, "/dev", 4) ? 0x01021994 : 0xEF53, 4096 };      /* SELinux: proc_fs.c */
+    uint64_t b[15] = { !strncmp(real, "/proc", 5) ? 0x9FA0 : !strncmp(real, "/dev", 4) ? 0x01021994 : 0xEF53, 4096 };
     uint64_t f = v.f_frsize ? v.f_frsize : 4096;
     b[2] = (uint64_t)v.f_blocks * f / 4096, b[3] = (uint64_t)v.f_bfree * f / 4096, b[4] = (uint64_t)v.f_bavail * f / 4096, b[5] = v.f_files, b[6] = v.f_ffree, b[8] = 255, b[9] = 4096;
     memcpy((void *)to, b, 120);
