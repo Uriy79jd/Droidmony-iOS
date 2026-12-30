@@ -528,8 +528,11 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
     memcpy(sp + 16, "aarch64", 8);
     arc4random_buf(sp, 16);
     m->args[0] = (uint64_t)arg, m->args[1] = (uint64_t)arg + an;
+    /* HUAWEI's C library allocates with jemalloc built for 4 KiB pages, and stops ("Unsupported system page size") when told of larger ones.
+     * The kernel's memory calls already take places made for Linux's smaller pages. */
+    enum { GUEST_PAGE = 4096 };
     uint64_t aux[][2] = {
-        { 3, (uint64_t)at + 64 }, { 4, 56 }, { 5, *(uint16_t *)(at + 56) }, { 6, PAGE }, { 7, g == ld ? 0 : (uint64_t)lat }, { 8, 0 }, { 9, (uint64_t)at + g->entry },
+        { 3, (uint64_t)at + 64 }, { 4, 56 }, { 5, *(uint16_t *)(at + 56) }, { 6, GUEST_PAGE }, { 7, g == ld ? 0 : (uint64_t)lat }, { 8, 0 }, { 9, (uint64_t)at + g->entry },
         { 11, p->uid }, { 12, p->euid }, { 13, p->gid }, { 14, p->egid }, { 16, 0x1FB }, { 17, 100 }, { 15, (uint64_t)sp + 16 }, { 23, 0 }, { 25, (uint64_t)sp }, { 26, 0 },
         { 31, (uint64_t)execfn }, { 0, 0 } };
     uint64_t words = 1 + (uint64_t)argc + 1 + (uint64_t)envc + 1 + sizeof aux / 8;

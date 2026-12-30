@@ -36,6 +36,10 @@ Checked on the real firmware (7.0.0.107 SP8) on a Linux ARM64 machine: the packa
 programs and libraries of the system partition and all 1,102 ARM64 ones of vendor and chip_prod are rewrapped. Left as plain files: two eBPF
 objects, ArkCompiler's ahead-of-time code (`*.an`, which cannot run on iOS) and `libqoe_wifi.so`.
 
+On a Linux ARM64 machine, Harbor's kernel boots HarmonyOS 7's own init with this tree: 64 HarmonyOS processes run after 75 s (samgr,
+appspawn, audio, telephony, input, wallpaper, bootanimation and more); render_service crashes for want of a display driver
+(`docs/linux-boot-test.md`, `tools/linux-boot.sh`). Not tried on an iPhone yet.
+
 Not there yet, in the order they are needed for the first screen:
 
 - **Display, allocator and input drivers for HarmonyOS 7.** Droidmony's `drivers/display`, `drivers/allocator` talk to its Android side

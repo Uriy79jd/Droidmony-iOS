@@ -370,6 +370,16 @@ int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t p) {
 int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64_t to) {
     k_memory *m = PROC->mem;
     k_region r;
+    if ((flags & 3) == 3 && old == len && len && (to % PAGE || len % PAGE) && k_region_find(m, at, &r) && !r.obj && (r.prot & 1)) {
+        /* A move onto a place made for 4 KiB pages, inside memory that is already ours: HUAWEI's C library builds its table for checked jumps
+         * (CFI shadow) like this, a few 4 KiB pages at a time. The bytes are copied; the pages around keep what they hold. */
+        uint64_t a = DOWN(to), b = UP(to + len);
+        if (!wholly_owned(m, a, b - a) || mprotect((void *)a, b - a, PROT_READ | PROT_WRITE)) return -L_ENOMEM;
+        memcpy((void *)to, (void *)at, len);
+        k_mprotect(to, len, r.prot & 3);
+        k_munmap(m, at, len);
+        return (int64_t)to;
+    }
     old = UP(old), len = UP(len);
     if (at % PAGE || !len || !k_region_find(m, at, &r)) return -L_EFAULT;
     if (len <= old && !(flags & 2)) { if (len < old) k_munmap(m, at + len, old - len); return (int64_t)at; }
