@@ -234,6 +234,7 @@ int64_t k_dev_open(const char *path, uint32_t flags, k_file **out);
 bool k_dev_known(const char *path);
 void k_dev_list(const char *dir, void (*add)(void *, char, const char *), void *arg);
 extern char k_root[1024], k_system[1024];
+void k_proc_set(const char *path, const char *text);
 void k_stat_file(k_file *f, struct l_stat *s);
 
 /* ---- processes ---- */

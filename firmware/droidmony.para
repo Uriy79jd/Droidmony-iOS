@@ -1,0 +1,20 @@
+# Droidmony for iPhone: settings of HUAWEI's HarmonyOS 7 that an iPhone app needs. init reads this folder first, and what stands here is not
+# replaced by later files. The device's identity (model, serial number, country) comes from the kernel's command line, as on a Pura
+# (firmware/layout.py, Identity.cmdline in Droidmony), not from here.
+
+# Every app gets a program of its own from the start, rather than a copy of appspawn: a copy keeps its addresses, and on iOS all programs share
+# the addresses of one app (Harbor).
+startup.appspawn.cold.boot = true
+startup.appspawn.dfx.root.preload = true
+persist.sys.prefork.enable = false
+persist.appspawn.preload = false
+
+# Each script engine reserves addresses for its memory by this size (MB); the stock size for some twenty of them is more than an iPhone app's
+# addresses have to spare (Harbor).
+persist.ark.heap.poolsize = 768
+
+# ArkCompiler's ahead-of-time code (.an files) cannot run on iOS, which runs no code that was not signed into the app. Which parameter
+# switches it off in HarmonyOS 7 is not known yet; the .an files that convert/image.py cannot rewrap stay plain files (see convert-report.txt).
+
+# Hibernation takes 10 s and fails here (Droidmony).
+# (the parameter's name in HarmonyOS 7 is not known yet; Droidmony switches it off in the settings)

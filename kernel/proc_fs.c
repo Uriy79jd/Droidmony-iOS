@@ -21,6 +21,7 @@ static struct { const char *path, *text; char *now; } fixed[] = {
     { INPUT "1/event1/uevent", "MAJOR=13\nMINOR=65\nDEVNAME=input/event1\n" }, { INPUT "1/event1/dev", "13:65\n" },
     { "/proc/version", "Linux version 6.6.101 (harbor) #1 SMP PREEMPT\n" },
     { "/proc/cmdline", "loglevel=4 init=init ohos.boot.hardware=emulator ohos.boot.timeout_ratio=1 ohos.boot.appfreeze_ratio=1\n" },
+    { "/proc/dsmm/dsl", "" },                      /* parameters init reads before the firmware's own (Droidmony) */
     { "/proc/filesystems", "nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\n\text4\n" },
     { "/proc/loadavg", "1.00 1.00 1.00 1/500 1000\n" },
     { "/proc/swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n" },
@@ -60,6 +61,11 @@ static struct { const char *path, *text; char *now; } fixed[] = {
 };
 #define N_FIXED ((int)LEN(fixed))
 static k_lock fixed_l = K_LOCK_INIT;
+
+/* What stands in one of the files above from the start, such as the kernel's command line that a HUAWEI boot loader would give. */
+void k_proc_set(const char *path, const char *text) {
+    for (int i = 0; i < N_FIXED; i++) if (!strcmp(fixed[i].path, path)) { lock(&fixed_l); fixed[i].text = strdup(text); unlock(&fixed_l); return; }
+}
 
 static int cpus(void) { static int n; if (!n) n = (int)sysconf(_SC_NPROCESSORS_ONLN); return n; }
 static bool is(const char *a, const char *b) { return !strcmp(a, b); }

@@ -60,7 +60,8 @@ def convert(job):
     if path.endswith("/ld-musl-aarch64.so.1"):
         # All programs share the addresses an iPhone gives one app, and most of their threads never touch most of the 8 MB they get if they ask
         # for nothing. They get 1 MB, twice what iOS gives. The number stands before the default size of the guard below a stack.
-        if raw.count(EIGHT) != 1:
+        # HUAWEI's HarmonyOS 7 already has 1 MB there (__default_stacksize, then __default_guardsize).
+        if raw.count(EIGHT) != 1 and raw.count(struct.pack("<II", 1 << 20, 8192)) < 1:
             raise SystemExit(f"{path}: where is the usual stack size?")
         raw = raw.replace(EIGHT, struct.pack("<II", 1 << 20, 8192))
     try:

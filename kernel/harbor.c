@@ -38,6 +38,35 @@ void harbor_missing(char *text, size_t room) {
     for (int i = 0; i < n_missing && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s %#llx %#llx: %d times, first %s\n", missing[i].what, (unsigned long long)missing[i].a, (unsigned long long)missing[i].b, missing[i].n, missing[i].who);
 }
 
+/* Droidmony: the kernel's command line a HUAWEI boot loader would give (model, country, serial number), and /proc/dsmm/dsl, as files that
+ * firmware/layout.py made. The app makes the serial number once ("DRMY" and twelve characters) and gives it with the time zone. */
+static char *slurp(const char *system, const char *name) {
+    char p[1200]; snprintf(p, sizeof p, "%s/files/.droidmony/%s", system, name);
+    FILE *f = fopen(p, "r"); if (!f) return NULL;
+    char *b = calloc(1, 65537); size_t n = fread(b, 1, 65536, f); fclose(f); b[n] = 0; return b;
+}
+static void put_word(char *out, size_t room, const char *in, const char *mark, const char *with) {
+    size_t at = 0, m = strlen(mark);
+    for (const char *s = in; *s && at + 1 < room; ) {
+        if (!strncmp(s, mark, m)) { at += (size_t)snprintf(out + at, room - at, "%s", with); s += m; } else out[at++] = *s++;
+    }
+    out[MIN(at, room - 1)] = 0;
+}
+char droidmony_cmdline[4096];
+void droidmony_identity(const char *system) {
+    char *c = slurp(system, "cmdline"), *d = slurp(system, "dsl");
+    if (c) {
+        const char *sn = getenv("DROIDMONY_SERIAL"), *zone = getenv("DROIDMONY_ZONE");
+        char a[4096];
+        put_word(a, sizeof a, c, "@SN@", sn && *sn ? sn : "DRMY000000000000");
+        put_word(droidmony_cmdline, sizeof droidmony_cmdline, a, "@ZONE@", zone && *zone ? zone : "UTC");
+        k_proc_set("/proc/cmdline", droidmony_cmdline);
+        k_say("droidmony: cmdline %s", droidmony_cmdline);
+    } else k_say("droidmony: no .droidmony/cmdline; the emulator's command line stays");
+    if (d) k_proc_set("/proc/dsmm/dsl", d);
+    free(c), free(d);
+}
+
 bool harbor_init(const char *system, const char *root, harbor_output o, void *user, char *why, size_t room) {
     out = o, out_user = user;
     const char *v = getenv("HARBOR_VERBOSE");
@@ -51,6 +80,7 @@ bool harbor_init(const char *system, const char *root, harbor_output o, void *us
     k_rooms_keep();
     if (!k_files_init(system, root)) { snprintf(why, room, "The system's files are not complete."); return false; }
     if (!k_port_packs(system)) { snprintf(why, room, "The system's programs could not be opened."); return false; }
+    droidmony_identity(system);
     return k_files_whole(why, room);
 }
 

@@ -94,7 +94,12 @@ static void host_stat(const struct stat *h, const k_attr *a, struct l_stat *s) {
     s->atime = ATIME(h).tv_sec, s->atime_ns = ATIME(h).tv_nsec, s->mtime = MTIME(h).tv_sec, s->mtime_ns = MTIME(h).tv_nsec, s->ctime = CTIME(h).tv_sec, s->ctime_ns = CTIME(h).tv_nsec;
 }
 static bool host_path(const char *real, char out[NAME * 2]) { return (size_t)snprintf(out, NAME * 2, "%s%s", k_root, real) < NAME * 2; }
-static bool fixed_part(const char *real) { return !strncmp(real, "/system", 7) || !strncmp(real, "/vendor", 7); }
+/* The firmware's own partitions, read-only and signed into the app. HUAWEI's HarmonyOS has more of them than OpenHarmony's emulator image. */
+static bool fixed_part(const char *real) {
+    static const char *const parts[] = { "/system", "/vendor", "/sys_prod", "/chip_prod", "/cust", "/.droidmony" };
+    for (size_t i = 0; i < LEN(parts); i++) { size_t n = strlen(parts[i]); if (!strncmp(real, parts[i], n) && (!real[n] || real[n] == '/')) return true; }
+    return false;
+}
 static void stock_stat(node *x, struct l_stat *s) {
     memset(s, 0, sizeof *s);
     s->dev = 0xFD00, s->ino = 1000 + ((uint64_t)x >> 4 & 0xFFFFFFFF), s->nlink = 1, s->blksize = 4096;
