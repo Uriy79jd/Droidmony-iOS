@@ -634,8 +634,9 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
     for (int i = 0; i < m->n; i++) {
         s->r[i] = part(&m->r[i], m->r[i].at, m->r[i].len);
         /* Writable memory is private to each; so is read-only memory that is not a program's (a RELRO, a file read in): the one that is in
-         * may put something else at the same address, and only a program's parts can be placed again from the program. */
-        bool ro = (m->r[i].prot & 3) == 1 && !m->r[i].obj && m->r[i].len <= (64ull << 20);
+         * may put something else at the same address, and only a program's code can be placed again from the program. */
+        const k_program *g = m->r[i].obj && !m->r[i].shared ? m->r[i].obj : NULL;
+        bool ro = (m->r[i].prot & 7) == 1 && m->r[i].len <= (64ull << 20) && (!g || m->r[i].off >= g->code_size);   /* a program's data too: its RELRO is relocated */
         if (((m->r[i].prot & 3) != 3 && !ro) || m->r[i].shared) continue;
         copying c = { m->r[i].at, m->r[i].len, NULL };
         if (!k_try(copy_out, &c)) k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
@@ -677,8 +678,9 @@ void k_restore_memory(k_memory *m, k_saved *s) {
             if (mprotect((void *)r->at, r->len, PROT_READ | PROT_WRITE)) zero(r->at, r->len, PROT_READ | PROT_WRITE);
             k_port_copy_back(s->copy[i], r->at, r->len);
             if ((r->prot & 3) != 3 && DOWN(r->at + r->len) > UP(r->at)) mprotect((void *)UP(r->at), DOWN(r->at + r->len) - UP(r->at), (int)(r->prot & 3));
-        } else if (!intact[i] && r->obj && !r->shared) {
-            if (!place_program(r->obj, r->at, r->len, r->off, (int)(r->prot & 3), false)) k_say("%s[%d]: cannot place %s again at %#llx", s->owner->comm, s->owner->pid, r->name ? r->name : "a program", (unsigned long long)r->at);
+        } else if (!intact[i] && r->obj && !r->shared && r->off < ((const k_program *)r->obj)->code_size) {    /* code, and what is read-only beside it */
+            const k_program *g = r->obj;
+            if (r->off < g->code_size && !place_program(g, r->at, MIN(r->len, g->code_size - r->off), r->off, (int)(r->prot & 3), false)) k_say("%s[%d]: cannot place %s again at %#llx", s->owner->comm, s->owner->pid, r->name ? r->name : "a program", (unsigned long long)r->at);
         } else if (!(r->prot & 4) && !r->shared) mprotect((void *)r->at, r->len, (int)(r->prot & 3));
         insert(m, m->n, *r);
     }
