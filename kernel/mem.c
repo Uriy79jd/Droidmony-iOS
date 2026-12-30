@@ -286,12 +286,20 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
     uint64_t base = fixed ? at - in : 0;
     if (in) {
         if (shared || !wholly_owned(m, base, len)) return -L_EINVAL;
-        if (mprotect((void *)base, len, PROT_READ | PROT_WRITE)) return -L_EINVAL;
-        memset((void *)at, 0, len - in);
+        /* The file is read before anything here changes: a refusal must leave the memory as it was. HUAWEI's loader shares a library's
+         * relocated part (RELRO, its GOT) through a memory file this way, and goes on with what is there when the mapping fails; zeroed
+         * first, every app's GOT was empty (appspawn's children jumped to 0 from libsecurity_component_client_enhance). */
+        void *bytes = NULL; int64_t got = 0;
         if (!anon) {
-            if (f->ops == &k_program_ops) return -L_EINVAL;
-            if (f->host < 0 || !read_at(f->host, at, len - in, off)) return -L_EACCES;
+            if (f->ops == &k_program_ops || !f->ops->read) return -L_EINVAL;
+            if (!(bytes = malloc(len - in))) return -L_ENOMEM;
+            got = f->ops->read(f, bytes, len - in, (int64_t)off);
+            if (got < 0) { free(bytes); return -L_EACCES; }
         }
+        if (mprotect((void *)base, len, PROT_READ | PROT_WRITE)) { free(bytes); return -L_EINVAL; }
+        memset((void *)at, 0, len - in);
+        if (bytes) memcpy((void *)at, bytes, (size_t)got), free(bytes);
+        if (prot != (PROT_READ | PROT_WRITE)) k_mprotect(at, len - in, (uint64_t)prot);
         return (int64_t)at;
     }
     if (fixed) {

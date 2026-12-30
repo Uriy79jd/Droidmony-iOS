@@ -78,6 +78,7 @@ int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value) {
     k_process *me = k_self() ? PROC : NULL;
     int64_t info[4] = { code, me ? me->pid | (int64_t)me->uid << 32 : 0, (int64_t)value, 0 };
     int64_t r = -L_ESRCH;
+    if (sig == 9 && me && pid != me->pid && k_verbose) k_say("%s[%d] kills %d (thread %d)", me->comm, me->pid, pid, tid);  /* who ends whom (apps killed before they say anything) */
     lock(&k_tasks);
     int group = pid == 0 ? me->pgid : pid < -1 ? -pid : 0;
     for (k_process *p = k_processes; p; p = p->next) {
