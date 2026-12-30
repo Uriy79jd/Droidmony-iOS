@@ -37,10 +37,31 @@ Added: kernel/msh.c answers Droidmony's display protocol (composer and allocator
 vendor/ by firmware/prepare.sh); render_service is set to OpenGL ES (persist.sys.graphic.GpuApitype=0) through Harbor's gpu/ driver, on Linux
 through Mesa (kernel/gpu_linux.c, GL=... in tools/linux-boot.sh). ptrace and bpf answer EPERM.
 
-Not verified: with the larger test tree of this run (system/app/SceneBoard, fonts, resources and more vendor/chip_prod data; sys_prod left out),
-HarmonyOS' init takes a fault of its own right after the INIT_PRE_PARAM_LOAD hooks (just after it reads /proc/cmdline); its crash handler runs and
-the boot detector reboots ("bootfail ... panic"), again and again. The kernel of bf8ddf6 does the same with this tree, so the cause is in the tree,
-not in the new kernel code; the smaller test tree of 2026-12-29 booted. render_service was never reached and no frame was drawn.
-Next: find what init reads there that the smaller tree did not have (HARBOR_WATCH=init shows its calls).
-Also tried: SELinux announced as present (selinuxfs, SELINUX_MAGIC, Droidmony's "access" answers): the parameter service then refused
-parameters ("Forbid to read parameter"); taken out again.
+### The "init crash" after /proc/cmdline (solved 2026-12-30)
+It was not the firmware. The larger test tree was laid out on the sandbox's JuiceFS, and its root folder (WORK/root) with it: JuiceFS keeps no
+extended attributes, and Harbor's kernel keeps every owner, mode and SELinux label of the root in `user.harbor`. Every chmod failed
+(EOPNOTSUPP), init's parameter service could not make `/dev/unix/socket/paramservice` public ("Failed to chmod ... err 95", "[startup_failed]
+Init param service failed"), and init rebooted at once; the kernel of bf8ddf6 did the same, which made the tree look guilty. The smaller tree of
+2026-12-29 had its root on a filesystem with attributes. `tools/linux-boot.sh` now checks for them (ROOT= or a folder in /tmp).
+Linux also refuses `user.*` attributes on sockets and fifos (EPERM): chmod of a socket is now taken as done (`kernel/vfs.c`).
+
+### What came next, in the order it stopped the boot
+1. **hdf_devmgr ended 4 times, init panicked** ("critical service crashed hdf_devmgr"): samgr refused its system ability 5100 ("AddSystemAbilityInner
+   selinux permission denied, callSid:" empty). HarmonyOS asks SELinux, as Droidmony answers it: on, and nothing refused. Now in the kernel:
+   selinuxfs answers (`/sys/fs/selinux/*`, every access question yes), each process's context (`/proc/<pid>/attr/current`, set by init through
+   `attr/exec` before a service starts, kept across exec), `SO_PEERSEC` for the parameter service, binder's security context for the objects that
+   ask for it (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`, `BR_TRANSACTION_SEC_CTX`, samgr), and `security.selinux` on HUAWEI's own files.
+2. **foundation ended 4 times (signal 9), init panicked**: init kills foundation whenever render_service ends, and render_service ended by signal
+   11 in `HgmRenderContext::NotifyRpHgmFrameRate` with a null context: `RSMainThread::Init` returns early when the render engine has no
+   `Drawing::GPUContext`. Skia made none because the Linux GPU path claimed Mesa's OpenGL ES 3.2 and all of its extensions (KHR_debug,
+   tessellation ...), for which Skia looks for functions Harbor's driver does not have. The Linux path now answers what the iPhone answers
+   (`gpu_apple.m`): OpenGL ES 3.0, GLSL ES 3.00, a short list of extensions, also through `glGetStringi`.
+3. HarmonyOS 7 sends most log lines as numbers of format strings; `persist.sys.hilog.binary.on = false` (firmware/droidmony.para) asks for text,
+   and `HARBOR_VERBOSE=1` shows what reaches hilogd with the sender (HarmonyOS 7's 32-byte header is read too).
+
+### Where it stands (sandbox, 150 s, test tree with system/app/SceneBoard, fonts, resources, sys_prod/etc; no sys_prod apps or variant)
+No reboot. 88 processes run after 150 s. Of the 19 boot events init waits for, 14 arrive: samgr, param_watcher, hdf_devmgr, appspawn,
+concurrentTaskService, netmanager, netsysnative, powermgr, avsessionservice, renderservice, bootanimation.started/finished, bms.main.bundles,
+appfwk; also composer_host and bootanimation.ready. Missing: account, huksService, wms, launcher, lockscreen. render_service runs and the
+display driver shows frames (2 frames of 1080x2340, black: nothing visible drawn yet). Still ending: rgm_engine (the Android container's,
+signal 11 in /system/bin/sh), several short-lived children killed by init (signal 9).

@@ -260,6 +260,7 @@ struct k_process {
     int parent_dies;                              /* and it, when its parent ends */
     k_queue children, ended;
     char comm[16]; char *exe, *cmdline; size_t cmdline_len;
+    char ctx[96], exec_ctx[96];                   /* SELinux: its context, and the one its next program gets (attr/exec) */
     char oom[8]; uint64_t started;
     k_memory *sharing; k_saved *away; _Atomic bool leaving; uint64_t since; _Atomic int pins;    /* share.c. pins: children by vfork that use the memory now */
     k_timer alarm; uint64_t alarm_every;

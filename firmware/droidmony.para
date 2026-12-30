@@ -22,3 +22,7 @@ persist.ark.heap.poolsize = 768
 # render_service draws with OpenGL ES (0) rather than Vulkan (1) or HUAWEI's DDGR (2): on the iPhone OpenGL ES goes straight to the GPU through
 # Harbor's driver (gpu/, kernel/gpu_apple.m), Vulkan needs MoltenVK, which is not in yet (lib2d_graphics reads this once at its start).
 persist.sys.graphic.GpuApitype = 0
+
+# Logs as text rather than as numbers of format strings (HiLogPrintDictNew): the log the kernel shows (HARBOR_VERBOSE) and the Copy Report can
+# then be read without HUAWEI's dictionaries.
+persist.sys.hilog.binary.on = false

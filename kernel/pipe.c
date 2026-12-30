@@ -78,11 +78,23 @@ static int64_t broken_pipe(bool quiet) {
     return -L_EPIPE;
 }
 
-/* For looking for faults: what programs tell the log service. */
-static void show_log(const char *d, size_t n) {
-    uint16_t kind; int32_t id[2]; memcpy(&kind, d + 2, 2), memcpy(id, d + 20, 8);
-    size_t tag = kind >> 10;
-    if (28 + tag <= n) k_say("log %c %d/%d %.*s: %.*s", "???DIWEF"[kind >> 7 & 7], id[0], id[1], (int)tag, d + 28, (int)(n - 28 - tag), d + 28 + tag);
+/* For looking for faults: what programs tell the log service. OpenHarmony's header is 28 bytes, HarmonyOS 7's 32 (the tag ends with its
+   0 either way, which tells them apart). HarmonyOS 7 sends many lines as a format string's number and binary arguments: those are shown as
+   the readable pieces they carry. */
+static void show_log(const k_process *from, const char *d, size_t n) {
+    uint16_t kind; memcpy(&kind, d + 2, 2);
+    size_t tag = kind >> 10, at = 28;
+    if (!tag) return;
+    if (32 + tag <= n && d[32 + tag - 1] == 0 && (28 + tag > n || d[28 + tag - 1] != 0)) at = 32;
+    if (at + tag > n) return;
+    char text[600]; size_t o = 0;
+    for (size_t i = at + tag; i < n && o < sizeof text - 1; i++) {
+        unsigned char c = (unsigned char)d[i];
+        if (c >= 32 && c < 127) text[o++] = (char)c;
+        else if (o && text[o - 1] != ' ') text[o++] = ' ';
+    }
+    text[o] = 0;
+    k_say("log %s[%d] %c %.*s: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], (int)tag - 1, d + at, text);
 }
 
 static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_t nv, k_file **files, int nfile, const int32_t *cred, bool wait, bool quiet) {
@@ -106,7 +118,7 @@ static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_
         }
         if (r < 0) { free_message(m); break; }
         if (cred) memcpy(m->cred, cred, 12); else m->cred[0] = p->pid, m->cred[1] = (int32_t)p->euid, m->cred[2] = (int32_t)p->egid;
-        if (k_verbose && s->type == 2 && n > 28 && strstr(to->name + 2, "hilogInput")) show_log(m->data, n);
+        if (k_verbose && s->type == 2 && n > 28 && strstr(to->name + 2, "hilogInput")) show_log(p, m->data, n);
         m->token[0] = t->token, m->token[1] = t->first_token;
         if (nfile) m->file = files, m->nfile = nfile, files = NULL, nfile = 0;
         if (s->name_n && s->type == 2) m->from = malloc((size_t)s->name_n), memcpy(m->from, s->name, (size_t)s->name_n), m->from_n = s->name_n;
@@ -471,7 +483,15 @@ static int64_t socket_options(k_file *f, sock *s, bool set, const uint64_t *a) {
     case 38: v[0] = 0; break;
     case 39: v[0] = 1; break;
     case 4: break;
-    case 31: return -L_ENOPROTOOPT;
+    case 31: {                              /* SO_PEERSEC: the peer's SELinux context (the parameter service and samgr ask) */
+        char c[96] = "u:r:init:s0";
+        if (!s->connected) return -L_ENOPROTOOPT;
+        lock(&k_tasks); k_process *q = k_process_find(s->peer_cred[0]); if (q && q->ctx[0]) snprintf(c, sizeof c, "%s", q->ctx); unlock(&k_tasks);
+        uint32_t want = (uint32_t)strlen(c) + 1;
+        if (cap < want) { *(uint32_t *)a[4] = want; return -L_ERANGE; }
+        memcpy((void *)a[3], c, want); *(uint32_t *)a[4] = want;
+        return 0;
+    }
     default: k_missing("local socket option", (uint64_t)opt, 0); return -L_ENOPROTOOPT;
     }
     memcpy((void *)a[3], v, MIN(cap, n));

@@ -38,7 +38,8 @@ objects, ArkCompiler's ahead-of-time code (`*.an`, which cannot run on iOS) and 
 
 On a Linux ARM64 machine, Harbor's kernel boots HarmonyOS 7's own init with this tree: 64 HarmonyOS processes run after 75 s (samgr,
 appspawn, audio, telephony, input, wallpaper, bootanimation and more); render_service crashes for want of a display driver
-(`docs/linux-boot-test.md`, `tools/linux-boot.sh`). Not tried on an iPhone yet.
+(`docs/linux-boot-test.md`, `tools/linux-boot.sh`). 2026-12-30, with SceneBoard, fonts and resources in the tree: no reboot, 88
+processes, 14 of init's 19 boot events, render_service up and the display driver showing (black) frames. Not tried on an iPhone yet.
 
 Not there yet, in the order they are needed for the first screen:
 

@@ -339,7 +339,7 @@ k_process *k_process_new(k_process *from) {
     p->started = k_now();
     if (!from) {
         p->umask = 022, p->caps = 0x1FFFFFFFFFFull, p->names = k_names_copy(&k_first_names);
-        strcpy(p->cwd, "/"), strcpy(p->oom, "0");
+        strcpy(p->cwd, "/"), strcpy(p->oom, "0"), strcpy(p->ctx, "u:r:kernel:s0");
         p->nfd = 64, p->fd = calloc(64, sizeof *p->fd), p->cloexec = calloc(64, 1);
         p->end_signal = L_SIGCHLD;
         return p;
@@ -352,6 +352,7 @@ k_process *k_process_new(k_process *from) {
     unlock(&from->files_l);
     p->names = k_names_hold(from->names);
     memcpy(p->cwd, from->cwd, sizeof p->cwd), memcpy(p->oom, from->oom, sizeof p->oom), memcpy(p->comm, from->comm, 16);
+    memcpy(p->ctx, from->ctx, sizeof p->ctx);
     p->umask = from->umask, p->caps = from->caps;
     p->uid = from->uid, p->euid = from->euid, p->suid = from->suid, p->gid = from->gid, p->egid = from->egid, p->sgid = from->sgid;
     memcpy(p->groups, from->groups, sizeof p->groups), p->ngroups = from->ngroups;
@@ -552,6 +553,8 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
     lock(&k_tasks);
     free(p->exe), free(p->cmdline);
     p->exe = strdup(g->path), p->cmdline = a, p->cmdline_len = an;
+    if (p->exec_ctx[0]) memcpy(p->ctx, p->exec_ctx, sizeof p->ctx), p->exec_ctx[0] = 0;
+    else if (p->pid == 1 && !strcmp(p->ctx, "u:r:kernel:s0") && !strcmp(p->comm, "init")) strcpy(p->ctx, "u:r:init:s0");
     unlock(&k_tasks);
     free(e);
     for (int s = 1; s <= 64; s++) if (p->act[s].handler > 1) p->act[s] = (k_action){ 0 };

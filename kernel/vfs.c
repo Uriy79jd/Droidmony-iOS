@@ -595,7 +595,13 @@ static int64_t change_attr(k_place *p, const uint32_t *mode, const uint32_t *uid
     if (mode) a.mode = (a.mode & 0170000) | (*mode & 07777);
     if (uid && *uid != ~0u) a.uid = *uid;
     if (gid && *gid != ~0u) a.gid = *gid;
-    if (SETX(h, OURS, &a, sizeof a)) return k_errno(errno);
+    if (SETX(h, OURS, &a, sizeof a)) {
+        /* Linux keeps no user.* attributes on sockets and fifos (EPERM): the host's socket stays as it is, the change is taken as done,
+           else init's parameter service fails to make /dev/unix/socket/paramservice public and reboots. */
+        struct stat hs;
+        if (!lstat(h, &hs) && (S_ISSOCK(hs.st_mode) || S_ISFIFO(hs.st_mode))) return 0;
+        return k_errno(errno);
+    }
     k_notify(p->real, IN_L_ATTRIB, 0);
     return 0;
 }
@@ -698,7 +704,7 @@ void k_stat_file(k_file *f, struct l_stat *s) {
 
 static int64_t put_statfs(uint64_t to, const char *real) {
     struct statvfs v; statvfs(k_root, &v);
-    uint64_t b[15] = { !strncmp(real, "/proc", 5) ? 0x9FA0 : !strncmp(real, "/dev", 4) ? 0x01021994 : 0xEF53, 4096 };
+    uint64_t b[15] = { !strncmp(real, "/sys/fs/selinux", 15) ? 0xF97CFF8C : !strncmp(real, "/proc", 5) ? 0x9FA0 : !strncmp(real, "/dev", 4) ? 0x01021994 : 0xEF53, 4096 };      /* SELinux: proc_fs.c */
     uint64_t f = v.f_frsize ? v.f_frsize : 4096;
     b[2] = (uint64_t)v.f_blocks * f / 4096, b[3] = (uint64_t)v.f_bfree * f / 4096, b[4] = (uint64_t)v.f_bavail * f / 4096, b[5] = v.f_files, b[6] = v.f_ffree, b[8] = 255, b[9] = 4096;
     memcpy((void *)to, b, 120);
@@ -732,7 +738,17 @@ static int64_t xattr(uint64_t nr, const uint64_t *a) {
     free(p);
     if (r < 0) return r;
     if (how != 2) { size_t i = 0; while (i < 255 && (name[i] = ((char *)a[1])[i])) i++; name[i] = 0; snprintf(full, sizeof full, THEIRS "%s", name); }
-    if (!*h) return how == 0 ? -L_EOPNOTSUPP : how == 2 ? 0 : -L_ENODATA;
+    if (!*h) {                              /* HUAWEI's own files: SELinux labels on them are taken as given (restorecon), and read back as system files */
+        bool se = how != 2 && !strncmp(name, "security.", 9);
+        if (how == 0) return se ? 0 : -L_EOPNOTSUPP;
+        if (how == 1 && se && !strcmp(name, "security.selinux")) {
+            static const char lab[] = "u:object_r:system_file:s0";
+            if (!a[3]) return sizeof lab;
+            if (a[3] < sizeof lab) return -L_ERANGE;
+            memcpy((void *)a[2], lab, sizeof lab); return sizeof lab;
+        }
+        return how == 2 ? 0 : -L_ENODATA;
+    }
     if (how == 0) {
         if ((a[4] & 1) && GETX(h, full, NULL, 0) >= 0) return -L_EEXIST;
         return SETX(h, full, (void *)a[2], a[3]) ? k_errno(errno) : 0;

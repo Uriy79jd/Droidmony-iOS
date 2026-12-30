@@ -12,11 +12,12 @@ typedef struct work { struct work *next; int kind; bool on; uint64_t cookie; uin
 typedef struct { work *first, **last; } works;
 typedef struct buffer { struct buffer *next; uint64_t at, size; call *c; node *target; bool free_ok, async; uint64_t data_n, off_n; k_file **fds; } buffer;
 
-struct node { work w; bproc *p; uint64_t ptr, cookie; int strong, weak; bool told_strong, told_weak; works async; bool async_busy; ref *refs; int uses; };
+struct node { work w; bproc *p; uint64_t ptr, cookie; int strong, weak; bool told_strong, told_weak, secctx; works async; bool async_busy; ref *refs; int uses; };
 struct ref { ref *next, *next_of_node; uint32_t handle; node *n; bproc *p; int strong, weak; bool wants_death; work death; bool death_sent; };
 struct call {
     work w; bthread *from; bproc *from_p; bproc *to_p; bthread *to; call *from_parent, *to_parent;
     buffer *b; uint32_t code, flags; uint64_t target_ptr, target_cookie; int pid; uint32_t uid; uint64_t token, first_token; bool reply;
+    uint64_t sec;                           /* where the caller's SELinux context is in the buffer, for an object that asked (samgr) */
 };
 struct bthread { bthread *next, *next_waiting; bproc *p; k_thread *t; works todo; call *stack; bool waiting, looper, polls; uint32_t error; uint64_t caller_token, caller_first; int caller_pid; };
 struct bproc {
@@ -211,7 +212,9 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
         if (!(d->flags & 1)) n->strong++;
     }
     /* A one-way call may not use up the room that answers need. */
-    if (!(d->flags & 1) || reply || p != to || to->used < to->size / 2) b = take_buffer(to, data + offs + ((extra + 7) & ~7ull));
+    /* FLAT_BINDER_FLAG_TXN_SECURITY_CTX: the callee wants to know the caller's SELinux context (samgr asks it of every system ability) */
+    size_t label = !reply && n && n->secctx ? strlen(me->ctx[0] ? me->ctx : "u:r:init:s0") + 1 : 0;
+    if (!(d->flags & 1) || reply || p != to || to->used < to->size / 2) b = take_buffer(to, data + offs + ((extra + 7) & ~7ull) + ((label + 7) & ~7ull));
     if (b) b->data_n = d->data_n, b->off_n = d->off_n;
     atomic_fetch_add(&to->refs_n, 1);
     unlock(&L);
@@ -220,6 +223,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
     c = calloc(1, sizeof *c);
     c->code = d->code, c->flags = d->flags, c->pid = me->pid, c->uid = me->euid, c->reply = reply, c->from_p = p;
     c->token = kt->token, c->first_token = kt->first_token;
+    if (b && label) c->sec = b->at + data + offs + ((extra + 7) & ~7ull), memcpy((void *)c->sec, me->ctx[0] ? me->ctx : "u:r:init:s0", label);
     lock(&L);
     uint64_t room = b ? b->at + data + offs : 0;
     uint64_t last = 0;
@@ -230,7 +234,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
         struct object *o = (struct object *)(b->at + off);
         if (o->type == T_BINDER || o->type == T_WEAK_BINDER) {
             node *x = node_at(p, o->handle);
-            if (!x) x = node_new(p, o->handle, o->cookie);
+            if (!x) x = node_new(p, o->handle, o->cookie), x->secctx = o->flags & 0x1000;
             ref *r = to->dead ? NULL : ref_to(to, x);
             if (!r) NOT_OK("gone", 0)
             if (o->type == T_BINDER) ref_strong(r, 1, t, &w), o->type = T_HANDLE; else ref_weak(r, 1, t, &w), o->type = T_WEAK_HANDLE;
@@ -438,9 +442,10 @@ static int64_t answers(bproc *p, bthread *t, uint64_t at0, uint64_t size, uint64
             if (!b) { free(c); break; }
             d.target = c->reply ? 0 : c->target_ptr, d.cookie = c->reply ? 0 : c->target_cookie, d.code = c->code, d.flags = c->flags;
             d.pid = c->from || c->reply ? (c->reply ? 0 : c->pid) : 0, d.uid = c->uid, d.data_n = b->data_n, d.off_n = b->off_n, d.data = b->at, d.off = b->at + ((b->data_n + 7) & ~7ull);
-            out[0] = c->reply ? 0x80407203 : 0x80407202;
+            out[0] = c->reply ? 0x80407203 : c->sec ? 0x80487202 : 0x80407202;
             k_copy((void *)at, out, 4), k_copy((void *)(at + 4), &d, 64);
             at += 68;
+            if (!c->reply && c->sec) k_copy((void *)at, &c->sec, 8), at += 8;       /* BR_TRANSACTION_SEC_CTX */
             b->free_ok = true, b->c = NULL;
             if (!c->reply) t->caller_token = c->token, t->caller_first = c->first_token, t->caller_pid = c->pid;
             if (!c->reply && !(c->flags & 1)) c->to = t, c->to_parent = t->stack, t->stack = c, c->b = NULL;
@@ -511,7 +516,8 @@ static int64_t binder_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
     case 0x6207: case 0x620D: {
         lock(&L);
         if (manager[p->which]) r = -L_EBUSY;
-        else { node *n = node_new(p, 0, 0); n->strong = n->weak = 1, n->told_strong = n->told_weak = true, n->uses = 1; manager[p->which] = n; p->context = true; }
+        else { node *n = node_new(p, 0, 0); n->strong = n->weak = 1, n->told_strong = n->told_weak = true, n->uses = 1; manager[p->which] = n; p->context = true;
+               if ((cmd & 0xFFFF) == 0x620D) { uint32_t o[6]; if (k_copy(o, (void *)arg, 24)) n->secctx = o[1] & 0x1000; } }
         unlock(&L);
         return r;
     }

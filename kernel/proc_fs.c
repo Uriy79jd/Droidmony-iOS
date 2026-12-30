@@ -22,7 +22,7 @@ static struct { const char *path, *text; char *now; } fixed[] = {
     { "/proc/version", "Linux version 6.6.101 (harbor) #1 SMP PREEMPT\n" },
     { "/proc/cmdline", "loglevel=4 init=init ohos.boot.hardware=emulator ohos.boot.timeout_ratio=1 ohos.boot.appfreeze_ratio=1\n" },
     { "/proc/dsmm/dsl", "" },                      /* parameters init reads before the firmware's own (Droidmony) */
-    { "/proc/filesystems", "nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\n\text4\n" },
+    { "/proc/filesystems", "nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tselinuxfs\n\text4\n" },
     { "/proc/loadavg", "1.00 1.00 1.00 1/500 1000\n" },
     { "/proc/swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n" },
     { "/proc/modules", "" }, { "/proc/interrupts", "" }, { "/proc/diskstats", "" }, { "/proc/partitions", "major minor  #blocks  name\n" }, { "/proc/devices", "Character devices:\n\nBlock devices:\n" },
@@ -124,9 +124,41 @@ static const char *const sys_links[][2] = {
     { INPUT "0/subsystem", "../../../../class/input" }, { INPUT "1/subsystem", "../../../../class/input" }, { INPUT "0/event0/subsystem", "../../../../../class/input" }, { INPUT "1/event1/subsystem", "../../../../../class/input" },
 };
 
+typedef struct { char path[256]; char *text; int which; } note_file;
+static const k_ops note_ops;
+/* ---- SELinux, as Droidmony answers it (runtime/dev.cc): on, and nothing is refused. HarmonyOS asks it for permission (samgr for every system
+ * ability, the parameter service, hap_restorecon); every question about access is answered yes, and the contexts are taken as they are named. */
+static const char *const selinux_files[] = { "enforce", "deny_unknown", "checkreqprot", "mls", "policyvers", "status", "access", "create", "context", "load", "null", "reject_unknown", "member", "relabel", "user", "class" };
+static bool selinux_file(const char *path) { if (strncmp(path, "/sys/fs/selinux/", 16)) return false; for (size_t i = 0; i < LEN(selinux_files); i++) if (is(path + 16, selinux_files[i])) return true; return !strncmp(path + 16, "class/", 6) || !strncmp(path + 16, "booleans/", 9); }
+static int64_t selinux_open(const char *path, uint32_t flags, k_file **out) {
+    const char *q = path + 16; char *text; size_t n;
+    if (is(q, "enforce") || is(q, "deny_unknown") || is(q, "checkreqprot") || is(q, "reject_unknown")) text = "0", n = 1;
+    else if (is(q, "mls")) text = "1", n = 1;
+    else if (is(q, "policyvers")) text = "33", n = 2;
+    else if (is(q, "status")) {                 /* version 1, sequence 0, not enforcing, policy loaded once, unknown things allowed */
+        k_file *f = k_shm_new("selinux-status", 4096); uint32_t v[5] = { 1, 0, 0, 1, 0 };
+        if (!f) return -L_ENOMEM;
+        memcpy(k_shm_memory(f), v, sizeof v); *out = f; return 0;
+    } else if (is(q, "access") || is(q, "create") || is(q, "context") || is(q, "member") || is(q, "relabel") || is(q, "user")) {
+        /* the question is written over the start, and the answer read from where it ended: behind blanks, which reading skips */
+        k_file *f = k_shm_new("selinux", 4096);
+        if (!f) return -L_ENOMEM;
+        char *p = k_shm_memory(f); const char *yes = is(q, "access") ? "ffffffff ffffffff 0 ffffffff 1 0" : "";
+        memset(p, ' ', 2048); memcpy(p + 2048, yes, strlen(yes) + 1);
+        f->size = 2048 + strlen(yes) + 1; *out = f; return 0;
+    } else text = "", n = 0;                    /* load, null, the classes and booleans: there, and empty */
+    char *copy = malloc(n + 1); memcpy(copy, text, n + 1);
+    note_file *o = calloc(1, sizeof *o);
+    snprintf(o->path, sizeof o->path, "%s", path), o->text = copy, o->which = -1;
+    *out = k_file_new(&note_ops, o, flags), (*out)->size = n;
+    return 0;
+}
+
 int k_proc_kind(const char *path, char *link, size_t cap) {
     char b[64];
     if (is(path, "/proc") || is(path, "/sys")) return 'd';
+    if (is(path, "/sys/fs/selinux") || is(path, "/sys/fs/selinux/class") || is(path, "/sys/fs/selinux/booleans")) return 'd';
+    if (selinux_file(path)) return 'f';
     if (is(path, "/proc/self")) { snprintf(link, cap, "%d", k_self() ? PROC->pid : 1); return 'l'; }
     if (is(path, "/proc/thread-self")) { snprintf(link, cap, "%d/task/%d", PROC->pid, k_self()->tid); return 'l'; }
     if (is(path, "/proc/mounts")) { snprintf(link, cap, "self/mounts"); return 'l'; }
@@ -271,7 +303,8 @@ static bool process_text(FILE *f, k_process *p, k_thread *t, const char *r) {
     else if (is(r, "oom_score") || is(r, "oom_adj") || is(r, "loginuid") || is(r, "sessionid") || is(r, "wchan") || is(r, "sched_group_id") || is(r, "sched_init_task_load") || is(r, "personality")) fprintf(f, "0");
     else if (is(r, "timerslack_ns")) fprintf(f, "50000\n");
     else if (is(r, "tokenid")) fprintf(f, "%llu\n", (unsigned long long)(p->threads ? p->threads->token : 0));
-    else if (is(r, "attr/current")) fprintf(f, "u:r:init:s0");
+    else if (is(r, "attr/current") || is(r, "attr/prev")) fputs(p->ctx[0] ? p->ctx : "u:r:init:s0", f), fputc(0, f);
+    else if (is(r, "attr/exec")) { if (p->exec_ctx[0]) fputs(p->exec_ctx, f), fputc(0, f); }
     else if (!strncmp(r, "attr/", 5) || is(r, "environ") || is(r, "auxv") || is(r, "sched") || is(r, "clear_refs") || is(r, "sched_rtg_ctrl")) { }
     else if (is(r, "coredump_filter")) fprintf(f, "00000033\n");
     else if (is(r, "schedstat")) fprintf(f, "1000000 1000000 100\n");
@@ -286,7 +319,6 @@ static bool process_text(FILE *f, k_process *p, k_thread *t, const char *r) {
 }
 
 /* What is written goes where it belongs when it is written, not when the file is closed. */
-typedef struct { char path[256]; char *text; int which; } note_file;
 static int64_t note_read(k_file *f, void *to, uint64_t n, int64_t at) {
     note_file *o = f->p; uint64_t from = (uint64_t)(at < 0 ? f->pos : at);
     if (from >= f->size) return 0;
@@ -307,6 +339,8 @@ static int64_t note_write(k_file *f, const void *p, uint64_t n, int64_t at) {
     k_process *q = process_in(o->path, &r, &t);
     if (!q) e = -L_ESRCH;
     else if (is(r, "oom_score_adj")) snprintf(q->oom, sizeof q->oom, "%s", b);
+    else if (is(r, "attr/current")) { if (b[0]) snprintf(q->ctx, sizeof q->ctx, "%s", b); }
+    else if (is(r, "attr/exec")) snprintf(q->exec_ctx, sizeof q->exec_ctx, "%s", b);
     else if (is(r, "comm")) { if (t) snprintf(t->name, 16, "%s", b); if (!t || t->tid == q->pid) snprintf(q->comm, 16, "%s", b); }
     unlock(&k_tasks);
     return e;
@@ -330,6 +364,7 @@ int64_t k_names_enter(int fd) {
 
 int64_t k_proc_open(const char *path, uint32_t flags, k_file **out) {
     char *text = NULL, b[64]; size_t n = 0; int which = -1; const char *s;
+    if (selinux_file(path)) return selinux_open(path, flags, out);
     lock(&k_tasks);
     { const char *r; k_thread *t; k_process *p = process_in(path, &r, &t);
       if (p && !strncmp(r, "fd/", 3)) {     /* the open file itself */

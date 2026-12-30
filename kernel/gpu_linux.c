@@ -40,7 +40,7 @@ H(void, glPixelStorei, GLenum, GLint); H(void, glBindBuffer, GLenum, GLuint); H(
 H(void, glShaderSource, GLuint, GLsizei, const GLchar *const *, const GLint *); H(void, glCompileShader, GLuint); H(void, glGetShaderiv, GLuint, GLenum, GLint *); H(void, glGetShaderInfoLog, GLuint, GLsizei, GLsizei *, GLchar *);
 H(void, glLinkProgram, GLuint); H(void, glGetProgramiv, GLuint, GLenum, GLint *); H(void, glGetProgramInfoLog, GLuint, GLsizei, GLsizei *, GLchar *); H(void, glDrawBuffers, GLsizei, const GLenum *);
 H(void, glReadBuffer, GLenum); H(void, glInvalidateFramebuffer, GLenum, GLsizei, const GLenum *); H(void, glGetFramebufferAttachmentParameteriv, GLenum, GLenum, GLenum, GLint *);
-H(const unsigned char *, glGetString, GLenum); H(void, glUseProgram, GLuint); H(void, glDrawArrays, GLenum, GLint, GLsizei); H(void, glDrawElements, GLenum, GLsizei, GLenum, const void *);
+H(const unsigned char *, glGetString, GLenum); H(const unsigned char *, glGetStringi, GLenum, GLuint); H(void, glUseProgram, GLuint); H(void, glDrawArrays, GLenum, GLint, GLsizei); H(void, glDrawElements, GLenum, GLsizei, GLenum, const void *);
 H(GLint, glGetUniformLocation, GLuint, const GLchar *); H(void, glGetUniformiv, GLuint, GLint, GLint *); H(void, glGetAttachedShaders, GLuint, GLsizei, GLsizei *, GLuint *);
 H(void, glDrawRangeElements, GLenum, GLuint, GLuint, GLsizei, GLenum, const void *); H(void, glDrawArraysInstanced, GLenum, GLint, GLsizei, GLsizei); H(void, glDrawElementsInstanced, GLenum, GLsizei, GLenum, const void *, GLsizei);
 H(void, glTexParameteriv, GLenum, GLenum, const GLint *); H(void, glTexParameterf, GLenum, GLenum, float); H(void, glTexParameterfv, GLenum, GLenum, const float *); H(void, glGetTexParameteriv, GLenum, GLenum, GLint *);
@@ -65,7 +65,7 @@ static bool host(void) {
                 L(glDeleteTextures); L(glBindTexture); L(glTexStorage2D); L(glTexImage2D); L(glTexParameteri); L(glGenRenderbuffers); L(glBindRenderbuffer); L(glRenderbufferStorage);
                 L(glDeleteRenderbuffers); L(glGetIntegerv); L(glActiveTexture); L(glReadPixels); L(glPixelStorei); L(glBindBuffer); L(glFlush); L(glFinish); L(glGetError); L(glViewport);
                 L(glShaderSource); L(glCompileShader); L(glGetShaderiv); L(glGetShaderInfoLog); L(glLinkProgram); L(glGetProgramiv); L(glGetProgramInfoLog); L(glDrawBuffers); L(glReadBuffer);
-                L(glInvalidateFramebuffer); L(glGetFramebufferAttachmentParameteriv); L(glGetString); L(glUseProgram); L(glDrawArrays); L(glDrawElements); L(glGetUniformLocation);
+                L(glInvalidateFramebuffer); L(glGetFramebufferAttachmentParameteriv); L(glGetString); L(glGetStringi); L(glUseProgram); L(glDrawArrays); L(glDrawElements); L(glGetUniformLocation);
                 L(glGetUniformiv); L(glGetAttachedShaders); L(glDrawRangeElements); L(glDrawArraysInstanced); L(glDrawElementsInstanced); L(glTexParameteriv); L(glTexParameterf);
                 L(glTexParameterfv); L(glGetTexParameteriv); L(glGenerateMipmap); L(glTexSubImage2D); L(glCopyTexSubImage2D);
 #undef L
@@ -279,14 +279,38 @@ static void my_DrawElements(GLenum m, GLsizei n, GLenum t, const void *p) { sett
 static void my_DrawRangeElements(GLenum m, GLuint a, GLuint b, GLsizei n, GLenum t, const void *p) { settle(); glDrawRangeElements(m, a, b, n, t, p); }
 static void my_DrawArraysInstanced(GLenum m, GLint a, GLsizei n, GLsizei i) { settle(); glDrawArraysInstanced(m, a, n, i); }
 static void my_DrawElementsInstanced(GLenum m, GLsizei n, GLenum t, const void *p, GLsizei i) { settle(); glDrawElementsInstanced(m, n, t, p, i); }
-static const unsigned char *my_GetString(GLenum what) {
-    static char *list;
-    if (what == VERSION) return (const unsigned char *)"OpenGL ES 3.2 Harbor";
-    if (what == 0x1F03) {                   /* the machine's, and what HarmonyOS' programs look for */
-        if (!list) { const char *h = (const char *)glGetString(0x1F03); size_t n = strlen(h ? h : ""); list = malloc(n + 128); snprintf(list, n + 128, "%s GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3", h ? h : ""); }
-        return (const unsigned char *)list;
+/* What the iPhone offers (gpu_apple.m: OpenGL ES 3.0, Apple's extensions): the Linux machine answers the same, so what works here works there.
+ * Mesa's own 3.2 and extensions such as KHR_debug or tessellation would make Skia look for functions that the driver (gpu/names.h) and the iPhone
+ * do not have, and its GPU context would not be made (render_service: no GPUContext, then a null HgmRenderContext). */
+static const char *const offered[] = { "GL_EXT_color_buffer_half_float", "GL_EXT_color_buffer_float", "GL_EXT_texture_filter_anisotropic", "GL_EXT_read_format_bgra",
+    "GL_EXT_texture_format_BGRA8888", "GL_OES_texture_float_linear", "GL_OES_texture_half_float_linear", "GL_EXT_texture_rg", "GL_OES_rgb8_rgba8", "GL_OES_depth24",
+    "GL_OES_packed_depth_stencil", "GL_OES_standard_derivatives", "GL_EXT_sRGB", "GL_EXT_shadow_samplers", "GL_EXT_occlusion_query_boolean", "GL_EXT_debug_label",
+    "GL_EXT_debug_marker", "GL_EXT_discard_framebuffer", "GL_OES_element_index_uint", "GL_OES_texture_npot", "GL_EXT_texture_storage" };
+static const char *const ours[] = { "GL_OES_EGL_image", "GL_OES_EGL_image_external", "GL_OES_EGL_image_external_essl3" };
+static const char **ext_list; static int ext_n; static char *ext_all;
+static void extensions(void) {
+    if (ext_list) return;
+    const char **l = calloc(LEN(offered) + LEN(ours) + 1, sizeof *l); int n = 0; size_t len = 1;
+    GLint have = 0; glGetIntegerv(0x821D, &have);
+    for (GLint i = 0; i < have; i++) {
+        const char *e = (const char *)glGetStringi(0x1F03, (GLuint)i);
+        for (size_t k = 0; e && k < LEN(offered); k++) if (!strcmp(e, offered[k])) { l[n++] = offered[k]; break; }
     }
+    for (size_t k = 0; k < LEN(ours); k++) l[n++] = ours[k];
+    for (int i = 0; i < n; i++) len += strlen(l[i]) + 1;
+    char *all = calloc(1, len); for (int i = 0; i < n; i++) { if (i) strcat(all, " "); strcat(all, l[i]); }
+    ext_all = all, ext_n = n, ext_list = l;
+}
+static const unsigned char *my_GetString(GLenum what) {
+    if (what == VERSION) return (const unsigned char *)"OpenGL ES 3.0 Harbor";
+    if (what == SL_VERSION) return (const unsigned char *)"OpenGL ES GLSL ES 3.00";
+    if (what == 0x1F03) { extensions(); return (const unsigned char *)ext_all; }
     return glGetString(what);
+}
+static const unsigned char *my_GetStringi(GLenum what, GLuint i) {
+    if (what != 0x1F03) return glGetStringi(what, i);
+    extensions();
+    return i < (GLuint)ext_n ? (const unsigned char *)ext_list[i] : NULL;
 }
 static void my_GetIntegerv(GLenum what, GLint *v) {
     context *c = cur;
@@ -294,6 +318,7 @@ static void my_GetIntegerv(GLenum what, GLint *v) {
     case EXTERNAL_BOUND: *v = c ? (GLint)c->external[c->unit] : 0; return;
     case TEX_BINDING_2D: *v = c ? (GLint)c->plain[c->unit] : 0; return;
     }
+    if (what == 0x821D) { extensions(); *v = ext_n; return; }     /* GL_NUM_EXTENSIONS */
     glGetIntegerv(what, v);
     if ((what == DRAW_FB_BINDING || what == READ_FB_BINDING) && cur_s && (GLuint)*v == cur_s->fbo) *v = 0;
 }
@@ -304,7 +329,7 @@ static const void *const mine[][2] = {
     MY(ActiveTexture), MY(BindTexture), MY(TexParameteri), MY(TexParameteriv), MY(TexParameterf), MY(TexParameterfv), MY(GetTexParameteriv), MY(GenerateMipmap), MY(TexImage2D), MY(TexSubImage2D), MY(TexStorage2D),
     { "glTexStorage2DEXT", (void *)my_TexStorage2D }, MY(CopyTexSubImage2D), MY(FramebufferTexture2D), MY(DeleteTextures), { "glEGLImageTargetTexture2DOES", (void *)my_ImageTexture }, MY(ShaderSource), MY(CompileShader), MY(LinkProgram), MY(UseProgram),
     MY(DrawArrays), MY(DrawElements), MY(DrawRangeElements), MY(DrawArraysInstanced), MY(DrawElementsInstanced), { "glDrawArraysInstancedEXT", (void *)my_DrawArraysInstanced }, { "glDrawElementsInstancedEXT", (void *)my_DrawElementsInstanced },
-    MY(GetString), MY(GetIntegerv), { "glInsertEventMarkerEXT", (void *)none }, { "glPushGroupMarkerEXT", (void *)none }, { "glPopGroupMarkerEXT", (void *)none }, { "glLabelObjectEXT", (void *)none },
+    MY(GetString), MY(GetStringi), MY(GetIntegerv), { "glInsertEventMarkerEXT", (void *)none }, { "glPushGroupMarkerEXT", (void *)none }, { "glPopGroupMarkerEXT", (void *)none }, { "glLabelObjectEXT", (void *)none },
 #undef MY
 };
 static void find_functions(void) {
