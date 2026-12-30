@@ -36,7 +36,7 @@ bool k_port_packs(const char *dir) {
 }
 
 #define NEVER (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)
-int64_t k_port_shm_picture(int width, int height, int stride, void **surface) { return -1; }
+int64_t k_port_shm_picture(int width, int height, int stride, uint64_t size, void **surface) { return -1; }
 void k_port_picture_free(void *surface) { }
 uint64_t k_port_top(void) { int here; return (uint64_t)&here >= 1ull << 47 ? 1ull << 48 : 1ull << 47; }   /* hosts with 48 bits of addresses put stacks above 2^47 */
 void *k_port_reserve(uint64_t at, uint64_t len) {

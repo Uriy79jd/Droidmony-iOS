@@ -304,7 +304,8 @@ void k_futex_wake(uint64_t at, int n);
 int64_t k_gpu(k_thread *t, uint64_t nr);                                 /* gpu_apple.m */
 void k_gpu_gone(int pid);
 void k_gpu_thread_gone(void);
-k_file *k_shm_picture(const char *name, int width, int height, int stride);   /* memory that the GPU can see too, where there is one */
+k_file *k_shm_picture(const char *name, int width, int height, int stride);
+k_file *k_shm_picture_room(const char *name, int width, int height, int stride, uint64_t size);       /* with more memory behind it */   /* memory that the GPU can see too, where there is one */
 void *k_shm_surface(k_file *f);                                          /* its IOSurface, or NULL */
 int64_t k_input_open(int which, k_file **out);                           /* input.c */
 bool k_camera_there(void);                                               /* camera.c */
@@ -321,6 +322,11 @@ void k_input_size(int width, int height);
 int64_t k_drm_open(int minor, k_file **out);                                        /* display.c */
 void k_drawn(uint64_t from, uint64_t to);            /* how long the GPU took for a picture */
 void k_fence_open(k_file **out);                                         /* a finished fence */
+void k_screen_show(k_file *memory, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format);      /* format: DRM's four letters */
+void k_screen_size(int *w, int *h, int *hz);
+uint64_t k_screen_shown(void);                                           /* pictures so far */
+int64_t k_sock_answer(void *conn, const void *data, size_t n, k_file *file);       /* pipe.c: to the program at the other end of a socket the kernel answers; takes file over */
+void k_sock_unserve(void *conn);
 
 /* ---- saying things ---- */
 void k_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -357,7 +363,7 @@ void k_port_addresses(void);                /* says which great parts are free *
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len);
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len);
 int64_t k_port_shm_new(uint64_t size);      /* a handle */
-int64_t k_port_shm_picture(int width, int height, int stride, void **surface);
+int64_t k_port_shm_picture(int width, int height, int stride, uint64_t size, void **surface);      /* size: at least stride * height */
 void k_port_picture_free(void *surface);
 void k_port_shm_free(int64_t h);
 bool k_port_shm_map(int64_t h, uint64_t at, uint64_t len, uint64_t off, int prot);

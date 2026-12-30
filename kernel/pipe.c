@@ -14,6 +14,7 @@ struct sock {
     sock *peer;                             /* whose queue our writes go into */
     int type;                               /* 1 stream, 2 datagram, 5 packets in order; 0 a pipe */
     bool gone, no_more, deaf, bound, listening, connected, wants_cred, wants_time;
+    bool served;                            /* the kernel itself is at this end (msh.c) */
     int backlog, nwaiting; sock *waiting, *next_waiting;
     int32_t cred[3], peer_cred[3];
     char name[112], peer_name[112]; int name_n, peer_name_n; char *key;
@@ -23,6 +24,12 @@ struct sock {
     sock *next_bound;
 };
 static k_lock bound_l = K_LOCK_INIT; static sock *bound;
+/* msh.c: names the kernel answers itself, what comes in on such a connection, and its end */
+bool k_msh_named(const char *path);
+void k_msh_open(void *conn);
+void k_msh_got(void *conn, const void *data, size_t n, k_file **files, int nfile);
+void k_msh_gone(void *conn);
+int64_t k_msh_ioctl(void *conn, uint64_t cmd, uint64_t arg);
 extern const k_ops k_sock_ops;
 static const k_ops pipe_ops;
 #define SOCK(f) ((sock *)(f)->p)
@@ -53,6 +60,7 @@ static bool room(sock *to, size_t n) { return to->type == 2 ? to->count < 1024 &
 
 /* Takes m over when it worked. -L_EAGAIN if it is full. */
 static int64_t push(sock *to, message *m) {
+    if (to->served) { int64_t n = (int64_t)m->n; k_msh_got(to, m->data, m->n, m->file, m->nfile); free_message(m); return n; }
     lock(&to->l);
     int64_t r = to->gone || to->deaf ? -L_EPIPE : room(to, m->n) ? (int64_t)m->n : -L_EAGAIN;
     if (r >= 0) {
@@ -226,6 +234,7 @@ static int64_t sock_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
     sock *s = SOCK(f);
     if (cmd == 0x541B) { lock(&s->l); int n = (int)(packets(s) ? (s->first ? s->first->n : 0) : s->bytes); unlock(&s->l); *(int *)arg = n; return 0; }
     if (cmd == 0x5411) { *(int *)arg = 0; return 0; }
+    if ((cmd >> 8 & 0xFF) == 'M') { sock *p = peer_of(s); int64_t r = p && p->served ? k_msh_ioctl(p, cmd, arg) : -L_ENOTTY; if (p) unref(p); return r; }
     return -L_ENOTTY;
 }
 static void sock_stat(k_file *f, struct l_stat *s) { s->mode = 0140777, s->dev = 9, s->ino = (uint64_t)f->p >> 4 & 0xFFFFFFFF; }
@@ -245,6 +254,7 @@ static void sock_close(k_file *f) {
     while (m) { message *n = m->next; free_message(m); m = n; }
     while (w) { sock *n = w->next_waiting; lock(&w->l); w->gone = true; sock *q = hold(w->peer); unlock(&w->l); if (q) { k_wake(&q->q); unref(q); } unref(w); w = n; }
     k_wake(&s->q);
+    if (p && p->served) k_msh_gone(p);
     if (p) { k_wake(&p->q); unref(p); }
     /* Two ends that hold each other would stay for ever: whoever is closed last lets go. */
     lock(&s->l); p = s->peer; bool both = p && p->gone; if (both) s->peer = NULL; unlock(&s->l);
@@ -352,12 +362,38 @@ static int64_t sock_bind(sock *s, uint64_t addr, uint32_t len) {
     lock(&bound_l); s->bound = true, s->next_bound = bound, bound = s; unlock(&bound_l);
     return 0;
 }
+/* A connection whose other end is the kernel (msh.c): what the program sends goes to k_msh_got as it comes, k_sock_answer puts messages into its queue. */
+static int64_t serve(sock *s, const char raw[112], int n) {
+    sock *c = new_sock(s->type);
+    c->served = true;
+    memcpy(c->name, raw, 112), c->name_n = n, memcpy(s->peer_name, raw, 112), s->peer_name_n = n;
+    memcpy(s->peer_cred, c->cred, 12), memcpy(c->peer_cred, s->cred, 12);
+    lock(&s->l); c->peer = hold(s), s->peer = hold(c), c->connected = s->connected = true; unlock(&s->l);
+    k_msh_open(c);                          /* keeps our first reference */
+    k_wake(&s->q);
+    return 0;
+}
+int64_t k_sock_answer(void *conn, const void *data, size_t n, k_file *file) {
+    sock *c = conn, *to = peer_of(c);
+    if (!to) { if (file) k_put(file); return -L_EPIPE; }
+    message *m = calloc(1, sizeof *m + n);
+    m->room = m->n = n, memcpy(m->data, data, n);
+    if (file) m->file = malloc(sizeof *m->file), m->file[0] = file, m->nfile = 1;
+    int64_t r = push(to, m);
+    if (r < 0) free_message(m);
+    unref(to);
+    return r;
+}
+void k_sock_unserve(void *conn) { unref(conn); }
+
 static int64_t sock_connect(k_file *f, sock *s, uint64_t addr, uint32_t len) {
     char key[1100], raw[112];
     if (len >= 2 && *(uint16_t *)addr == 0) { lock(&s->l); sock *o = s->peer; (void)o, s->peer = NULL, s->connected = false; unlock(&s->l); return 0; }
     int64_t n = name_key(addr, len, false, key, raw);
-    if (n < 0) return n;
-    sock *to = find_bound(key);
+    bool ours = s->type == 5 && !s->connected && raw[2] && k_msh_named(raw + 2);
+    if (n < 0 && !ours) return n;
+    sock *to = n < 0 ? NULL : find_bound(key);
+    if (!to && ours) return serve(s, raw, 2 + (int)strlen(raw + 2) + 1);
     if (!to) return -L_ECONNREFUSED;
     if (to->type != s->type) { unref(to); return -L_EPROTOTYPE; }
     if (s->type == 2) {

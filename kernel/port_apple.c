@@ -148,8 +148,8 @@ int64_t k_port_shm_new(uint64_t size) {
     return h;
 }
 /* Memory that is a picture as well: the GPU draws on it and reads it as it is. */
-int64_t k_port_shm_picture(int width, int height, int stride, void **surface) {
-    const int bytes = 4, format = 'BGRA'; int64_t size = UP((int64_t)stride * height);
+int64_t k_port_shm_picture(int width, int height, int stride, uint64_t more, void **surface) {
+    const int bytes = 4, format = 'BGRA'; int64_t size = UP(MAX((int64_t)stride * height, (int64_t)more));        /* more: room behind the picture (HarmonyOS keeps a buffer's colour space there) */
     const void *k[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfacePixelFormat, kIOSurfaceAllocSize }, *v[6];
     v[0] = CFNumberCreate(NULL, kCFNumberIntType, &width), v[1] = CFNumberCreate(NULL, kCFNumberIntType, &height), v[2] = CFNumberCreate(NULL, kCFNumberIntType, &bytes);
     v[3] = CFNumberCreate(NULL, kCFNumberIntType, &stride), v[4] = CFNumberCreate(NULL, kCFNumberIntType, &format), v[5] = CFNumberCreate(NULL, kCFNumberSInt64Type, &size);

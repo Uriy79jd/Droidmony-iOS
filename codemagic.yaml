@@ -22,7 +22,7 @@ workflows:
           xcrun vtool -show-build out/Harbor.app/Harbor | head -20
       - name: Python with numpy
         script: |
-          python3 -m venv "$HOME/py" && "$HOME/py/bin/pip" -q install numpy
+          python3 -m venv "$HOME/py" && "$HOME/py/bin/pip" -q install numpy ziglang
       - name: Fetch HarmonyOS 7 from HUAWEI and take it apart
         script: |
           set -euo pipefail

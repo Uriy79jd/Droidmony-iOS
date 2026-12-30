@@ -162,6 +162,17 @@ static int64_t show(uint32_t id) {
     return f ? 0 : -L_ENOENT;
 }
 
+/* HarmonyOS 7's display driver (msh.c) puts a whole picture on the screen: no copy, the app shows this very memory. */
+void k_screen_show(k_file *memory, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format) {
+    lock(&l);
+    k_file *old = shown.memory;
+    shown = (fb){ 1, w, h, format, pitch, 0, k_hold(memory) }, shown_n++;
+    unlock(&l);
+    if (old) k_put(old);
+}
+void k_screen_size(int *w, int *h, int *hz) { *w = screen.width, *h = screen.height, *hz = screen.refresh; }
+uint64_t k_screen_shown(void) { k_lock_host(&l); uint64_t n = shown_n; k_unlock_host(&l); return n; }
+
 /* A picture every 1/60 s: when the next one is due. The beat is the real screen's, so that a picture has all the time between two of them, and none
  * waits twice while the next one is lost. */
 static _Atomic int64_t phase;

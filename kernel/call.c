@@ -211,6 +211,9 @@ static int64_t misc(uint64_t nr, const uint64_t *a, k_thread *t) {
     case 165: { struct rusage u; int64_t o[18] = { 0 }; getrusage(RUSAGE_SELF, &u); if (a[0] != ~0ull) o[0] = u.ru_utime.tv_sec / 20, o[1] = u.ru_utime.tv_usec, o[2] = u.ru_stime.tv_sec / 20, o[3] = u.ru_stime.tv_usec, o[4] = 50000; memcpy((void *)a[1], o, 144); return 0; }
     case 166: { uint32_t o = p->umask; p->umask = (uint32_t)a[0] & 0777; return o; }
     case 167: return prctl_call(t, a);
+    /* ptrace: HarmonyOS' crash dumper (processdump) looks at a crashed program with it; nothing may look into another program here, as on a phone
+     * that does not let it, and the dumper writes what it knows without. bpf: netsysnative's traffic counters, which an app cannot have. */
+    case 117: case 280: return -L_EPERM;
     case 168: if (a[0]) *(uint32_t *)a[0] = 0; if (a[1]) *(uint32_t *)a[1] = 0; return 0;
     case 169: clock_now(0, &ns); if (a[0]) { int64_t v[2] = { (int64_t)(ns / 1000000000), (int64_t)(ns % 1000000000 / 1000) }; memcpy((void *)a[0], v, 16); } if (a[1]) memset((void *)a[1], 0, 8); return 0;
     case 172: return p->pid;

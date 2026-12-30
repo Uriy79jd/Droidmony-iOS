@@ -449,15 +449,17 @@ k_file *k_shm_new(const char *name, uint64_t size) {
     if (size && k_shm_resize(f, size)) { k_put(f); return NULL; }
     return f;
 }
-k_file *k_shm_picture(const char *name, int width, int height, int stride) {
+k_file *k_shm_picture_room(const char *name, int width, int height, int stride, uint64_t size) {
     void *surface = NULL;
-    int64_t h = k_port_shm_picture(width, height, stride, &surface);
-    if (h < 0) return k_shm_new(name, (uint64_t)stride * (uint64_t)height);
+    size = MAX(size, (uint64_t)stride * (uint64_t)height);
+    int64_t h = k_port_shm_picture(width, height, stride, size, &surface);
+    if (h < 0) return k_shm_new(name, size);
     k_file *f = k_shm_new(name, 0);
     k_shm *s = f->p;
-    s->handle = h, s->size = UP((uint64_t)stride * (uint64_t)height), s->surface = surface, f->size = s->size;
+    s->handle = h, s->size = UP(size), s->surface = surface, f->size = s->size;
     return f;
 }
+k_file *k_shm_picture(const char *name, int width, int height, int stride) { return k_shm_picture_room(name, width, height, stride, 0); }
 void *k_shm_surface(k_file *f) { return ((k_shm *)f->p)->surface; }
 void *k_shm_memory(k_file *f) {
     k_shm *s = f->p;

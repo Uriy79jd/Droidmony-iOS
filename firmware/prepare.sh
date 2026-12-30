@@ -20,5 +20,7 @@ for p in vendor chip_prod sys_prod cust; do
     rm -f "$work/images/$p.image"
 done
 "$py" "$here/layout.py" "$work/stock"
+# the screen and the GPU: Droidmony's display composer and allocator, Harbor's OpenGL ES driver (drivers/build.sh)
+PYTHON="$py" bash "$here/../drivers/build.sh" "$work/stock"
 du -sh "$work/stock"/* 2>/dev/null | sort -h | tail -8
 echo "prepared in $(( $(date +%s) - start )) s"
