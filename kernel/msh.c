@@ -43,6 +43,7 @@ void k_msh_gone(void *sock) {
     c->gone = true, c->done = ~0ull;       /* nobody waits for its frames any more */
     k_wake(&c->q);
     k_sock_unserve(sock);
+    k_msh_sound_gone(sock);
     conn_put(c);
 }
 static void answer(void *sock, dmsg *m, size_t n, k_file *file) { if (k_sock_answer(sock, m, n, file) == -L_EPIPE) { } }
@@ -225,6 +226,12 @@ void k_msh_got(void *sock, const void *data, size_t n, k_file **files, int nfile
     }
     case D_FREE: buf_drop(m.seq); break;
     case D_SHOW: show(c, &m); break;
+    case D_AUDIO: case D_MIC: {             /* sound (kernel/sound.c): w Hz, h channels, fmt 1 s16, 2 float, 3 s24, 4 s32; stride bytes per frame, n frames per write */
+        uint64_t size; k_file *f = k_msh_sound_open(sock, m.type == D_MIC, m.w, m.h, (int)m.fmt, (int)m.stride, (int)m.n, &size);
+        dmsg r; memset(&r, 0, HEAD); r.type = m.type, r.size = size;
+        answer(sock, &r, HEAD, f);         /* the answer takes the file's reference; the ring keeps its own */
+        break;
+    }
     case D_LIGHT: break;
     case D_POWER: break;
     default: { static _Atomic int told; if (atomic_fetch_add(&told, 1) < 10) k_say("msh: packet %u is not answered here", m.type); }

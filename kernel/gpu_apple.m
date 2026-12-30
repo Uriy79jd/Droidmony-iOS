@@ -301,6 +301,12 @@ static void my_DrawArraysInstanced(GLenum m, GLint a, GLsizei n, GLsizei i) { se
 static void my_DrawElementsInstanced(GLenum m, GLsizei n, GLenum t, const void *p, GLsizei i) { settle(); glDrawElementsInstanced(m, n, t, p, i); }
 
 /* ---- questions ---- */
+static NSSet<NSString *> *offered(void) {
+    return [NSSet setWithArray:@[ @"GL_EXT_color_buffer_half_float", @"GL_EXT_color_buffer_float", @"GL_EXT_texture_filter_anisotropic", @"GL_EXT_read_format_bgra",
+        @"GL_EXT_texture_format_BGRA8888", @"GL_OES_texture_float_linear", @"GL_OES_texture_half_float_linear", @"GL_EXT_texture_rg", @"GL_OES_rgb8_rgba8", @"GL_OES_depth24",
+        @"GL_OES_packed_depth_stencil", @"GL_OES_standard_derivatives", @"GL_EXT_sRGB", @"GL_EXT_shadow_samplers", @"GL_EXT_occlusion_query_boolean", @"GL_EXT_debug_label",
+        @"GL_EXT_debug_marker", @"GL_EXT_discard_framebuffer", @"GL_OES_element_index_uint", @"GL_OES_texture_npot", @"GL_EXT_texture_storage" ]];
+}
 static NSArray<NSString *> *additions(void) {
     static NSArray *all; static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -308,8 +314,10 @@ static NSArray<NSString *> *additions(void) {
         glGetIntegerv(GL_NUM_EXTENSIONS, &n);
         for (int i = 0; i < n; i++) {
             NSString *s = @((const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i));
-            /* Apple's own ones come with functions that programs of OpenHarmony do not ask for by Apple's names. */
-            if (![s hasPrefix:@"GL_APPLE"] || [s isEqual:@"GL_APPLE_texture_format_BGRA8888"]) [a addObject:s];
+            /* Only the ones the Linux test machine offers too (gpu_linux.c, where Skia makes its GPU context with them): Apple's own ones come with
+             * functions programs of OpenHarmony do not ask for by Apple's names, and others (separate shader objects, map_buffer_range, instancing
+             * as extensions, PVRTC) would make Skia look for EXT-named functions that Harbor's driver (gpu/names.h) does not have. */
+            if ([offered() containsObject:s]) [a addObject:s];
         }
         for (NSString *s in @[ @"GL_OES_EGL_image", @"GL_OES_EGL_image_external", @"GL_OES_EGL_image_external_essl3", @"GL_EXT_texture_format_BGRA8888" ]) if (![a containsObject:s]) [a addObject:s];
         all = a;

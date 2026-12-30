@@ -165,3 +165,6 @@ int64_t k_futex(uint64_t at, uint64_t op, uint64_t val, uint64_t arg, uint64_t a
     k_missing("futex", (uint64_t)cmd, 0);
     return -L_ENOSYS;
 }
+
+/* From a thread of iOS (the sound's): wakes who waits on a number in shared memory, known by what it is a part of (msh sound rings). */
+void k_futex_wake_shared(const void *obj, uint64_t off, int n) { if (ready) wake((key){ obj, off }, n, ~0u); }

@@ -10,6 +10,7 @@
 void film_ready(void (*say)(NSString *));           /* film.m */
 void radio_ready(void (*say)(NSString *));          /* radio.m */
 void sound_ready(void (*say)(NSString *));          /* sound.m */
+void air_ready(void);                                /* air.m */
 void movie_ready(void (*say)(NSString *));          /* movie.m */
 #include <mach/mach.h>
 #include <os/lock.h>
@@ -457,7 +458,18 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
         char why[700] = "";
         say([@"harbor: " stringByAppendingString:device()]);
         if (!harbor_init(system.fileSystemRepresentation, root.fileSystemRepresentation, output, NULL, why, sizeof why)) { [self cannot:@"start" why:why]; return; }
-        film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say);
+        film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
+        /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIDevice *d = UIDevice.currentDevice; d.batteryMonitoringEnabled = YES;
+            void (^battery)(NSNotification *) = ^(NSNotification *n) {
+                float level = d.batteryLevel; UIDeviceBatteryState st = d.batteryState;
+                if (level >= 0) harbor_battery((int)(level * 100 + .5f), st == UIDeviceBatteryStateCharging, st == UIDeviceBatteryStateCharging || st == UIDeviceBatteryStateFull);
+            };
+            battery(nil);
+            [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceBatteryLevelDidChangeNotification object:nil queue:nil usingBlock:battery];
+            [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceBatteryStateDidChangeNotification object:nil queue:nil usingBlock:battery];
+        });
         const char *echo[] = { "/system/bin/toybox", "uname", "-a", NULL };
         int p = harbor_start(echo[0], echo, why, sizeof why);
         say([NSString stringWithFormat:@"harbor: the first program ended with %d %s", p < 0 ? p : harbor_wait(p, 20000), why]);

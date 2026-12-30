@@ -34,6 +34,17 @@ $zig c++ $X -DSYSTEM_NEW -fno-sized-deallocation -I"$here/drivers" -c "$here/dri
 $zig c++ $X -DSYSTEM_NEW -fno-sized-deallocation -I"$here/drivers" -c "$here/drivers/composer.cc" -o "$o/composer.o"
 $zig cc $L -Wl,-soname,libdisplay_buffer_vdi_impl.z.so "$o/gralloc.o" "$o/stub/libhilog.so" "$o/stub/libc++.so" "$o/stub/libc.so" -o "$o/libdisplay_buffer_vdi_impl.z.so"
 $zig cc $L -Wl,-soname,libdisplay_composer_vdi_impl.z.so "$o/composer.o" "$o/stub/libhilog.so" "$o/stub/libc++.so" "$o/stub/libc.so" -o "$o/libdisplay_composer_vdi_impl.z.so"
+# sound: Droidmony's audio driver (OpenHarmony's audio VDI) in place of the vendor's, which wants the Kirin sound chip; it talks protocol/pcm.h
+# (drivers/pcm.h) to the kernel (kernel/msh_sound.c), whose ring the iPhone's audio unit plays and the microphone fills
+$zig c++ $X -DSYSTEM_NEW -fno-sized-deallocation -I"$here/drivers" -I"$here/upstream/droidmony/drivers/audio" -c "$here/upstream/droidmony/drivers/audio/audio.cc" -o "$o/audio.o"
+$zig cc $L -Wl,-soname,libaudio_primary_impl.z.so "$o/audio.o" "$o/stub/libhilog.so" "$o/stub/libc++.so" "$o/stub/libc.so" -o "$o/libaudio_primary_impl.z.so"
+# Wi-Fi and the SIM: Droidmony's drivers in place of the vendor's radio, telling what the iPhone says (app/air.m -> harbor_network -> /dev/msh/wifi, /dev/msh/sim)
+stub libwpa_hdi_client.z.so WpaEventReport
+for x in hal:libwifi_hal_hw wpa:libwpa; do s=${x%%:*}; d=${x#*:}.z.so
+  $zig c++ $X -DSYSTEM_NEW -fno-sized-deallocation -I"$here/drivers" -c "$here/upstream/droidmony/drivers/wifi/$s.cc" -o "$o/wifi_$s.o"
+  $zig cc $L -Wl,-soname,$d "$o/wifi_$s.o" "$o/stub/libhilog.so" "$o/stub/libc++.so" "$o/stub/libwpa_hdi_client.z.so" "$o/stub/libc.so" -o "$o/$d"; done
+$zig c++ $X -DSYSTEM_NEW -fno-sized-deallocation -I"$here/drivers" -c "$here/upstream/droidmony/drivers/sim/ril.cc" -o "$o/ril.o"
+$zig cc $L -Wl,-soname,libmsh_ril.z.so "$o/ril.o" "$o/stub/libhilog.so" "$o/stub/libc.so" -o "$o/libmsh_ril.z.so"
 
 # OpenGL ES: Harbor's driver in the place of the phone's (libhvgr_v200.so, which links named it)
 G="$T -I$o/inc -DEGL_EGLEXT_PROTOTYPES -DEGL_NO_PLATFORM_SPECIFIC_TYPES -Wall -Wno-unused-function"
@@ -47,6 +58,8 @@ $zig cc $L -Wl,-soname,libEGL_impl.so "$o/egl.o" "$o/libGLESv2_impl.so" "$o/stub
 # into the tree: the links that named the phone's GPU driver for these go
 install -m 0644 "$o/libdisplay_composer_vdi_impl.z.so" "$lib/libdisplay_composer_vdi_impl.z.so"
 install -m 0644 "$o/libdisplay_buffer_vdi_impl.z.so" "$lib/passthrough/indirect/libdisplay_buffer_vdi_impl.z.so"
+install -m 0644 "$o/libaudio_primary_impl.z.so" "$lib/libaudio_primary_impl.z.so"
+for n in libwifi_hal_hw.z.so libwpa.z.so libmsh_ril.z.so; do install -m 0644 "$o/$n" "$lib/$n"; done
 for n in libEGL_impl.so libGLESv1_impl.so libGLESv2_impl.so libGLESv3_impl.so; do
   rm -f "$lib/passthrough/$n"; install -m 0644 "$o/$n" "$lib/passthrough/$n"
   sed -i.old "\|^/vendor/lib64/passthrough/$n |d" "$stock/links.txt" && rm -f "$stock/links.txt.old"

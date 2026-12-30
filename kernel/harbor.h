@@ -54,6 +54,12 @@ typedef void (*harbor_sound_switch)(int record, int rate, int channels);
 void harbor_sound(harbor_sound_switch f);
 void harbor_sound_take(int16_t *to, int frames, int channels);
 void harbor_sound_give(const int16_t *from, int frames, int channels);
+/* The battery as HarmonyOS sees it (/sys/class/power_supply): the iPhone's own, percent 0 to 100, whether it charges and whether it is plugged in.
+ * Any time, from any thread; without it HarmonyOS sees 80 % and no charger. */
+void harbor_battery(int percent, bool charging, bool plugged);
+/* Wi-Fi and the SIM as the iPhone sees them, for Droidmony's drivers in HarmonyOS (wifi, ril): which is "wifi", "sim", "sim1" or "modem", text its
+ * lines "key=value" (wifi: ssid, bssid, rssi, freq, speed, security, standard; empty: not on Wi-Fi. sim: state, level, type, roam, operator ...). */
+void harbor_network(const char *which, const char *text);
 /* Vibration: for so many milliseconds (0: stop), its strength and sharpness from 0 to 100. Set before booting. */
 typedef void (*harbor_vibrate)(int ms, int strength, int sharpness);
 void harbor_vibrator(harbor_vibrate f);

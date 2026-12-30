@@ -44,7 +44,10 @@ static uint64_t further(const stream *s, uint64_t p, uint64_t n) { p += n; retur
 static void scaled(int16_t *to, const int16_t *from, size_t n, int v) {
     if (v == 100) memcpy(to, from, n * 2); else for (size_t i = 0; i < n; i++) to[i] = (int16_t)(from[i] * v / 100);
 }
+static bool ring_take(int16_t *to, int frames, int channels);
+static bool ring_give(const int16_t *from, int frames, int channels);
 void harbor_sound_take(int16_t *to, int frames, int channels) {
+    if (ring_take(to, frames, channels)) return;
     size_t done = 0;
     inside[PLAY]++;
     stream *s = streams[PLAY];
@@ -63,6 +66,7 @@ void harbor_sound_take(int16_t *to, int frames, int channels) {
     if (to) memset(to + done * (size_t)channels, 0, ((size_t)frames - done) * (size_t)channels * 2);
 }
 void harbor_sound_give(const int16_t *from, int frames, int channels) {
+    if (ring_give(from, frames, channels)) return;
     inside[RECORD]++;
     stream *s = streams[RECORD];
     int st = s ? s->state : OPEN;
@@ -388,4 +392,105 @@ int64_t k_sound_open(int which, k_file **out) {     /* 0 the card, 1 to play, 2 
     if (!atomic_compare_exchange_strong(&streams[s->way], &none, s)) { free(s); return -L_EBUSY; }
     *out = k_file_new(&pcm_ops, s, 2);
     return 0;
+}
+
+/* ---- HarmonyOS 7's sound: Droidmony's audio driver (libaudio_primary_impl.z.so, upstream/droidmony/drivers/audio) asks over mshdisp (msh.c) for
+ * a stream (D_AUDIO to play, D_MIC to record) and gets a ring of shared memory (drivers/pcm.h): a DRing at its head, the samples from 4096 on,
+ * counters in frames that run over. The driver writes (wr) and the iPhone's audio unit reads (rd) here, or the microphone writes and the driver
+ * reads; tick changes and wakes the driver's futex whenever the other side moved. The ALSA card above stays for OpenHarmony 7.0 (Harbor). ---- */
+typedef struct { uint32_t wr, rd, tick, cap, hw, dead, last, skip, skips, fill; } dring;
+typedef struct { void *sock; k_file *f; dring *r; uint8_t *data; int rate, channels, fmt, fb; uint32_t skips; } mring;
+static _Atomic(mring *) rings[2];
+static _Atomic int in_ring[2];
+
+static int16_t sample(const uint8_t *p, int fmt) {
+    switch (fmt) {
+    case 1: { int16_t v; memcpy(&v, p, 2); return v; }
+    case 2: { float f; memcpy(&f, p, 4); f = f > 1 ? 1 : f < -1 ? -1 : f; return (int16_t)(f * 32767); }
+    case 3: return (int16_t)(p[1] | p[2] << 8);
+    default: { int32_t v; memcpy(&v, p, 4); return (int16_t)(v >> 16); }
+    }
+}
+static void put_sample(uint8_t *p, int fmt, int16_t v) {
+    switch (fmt) {
+    case 1: memcpy(p, &v, 2); break;
+    case 2: { float f = v / 32768.f; memcpy(p, &f, 4); break; }
+    case 3: p[0] = 0, p[1] = (uint8_t)v, p[2] = (uint8_t)(v >> 8); break;
+    default: { int32_t x = (int32_t)v << 16; memcpy(p, &x, 4); }
+    }
+}
+static void ring_moved(mring *m) {
+    atomic_fetch_add((_Atomic uint32_t *)&m->r->tick, 1);
+    k_futex_wake_shared(m->f->p, offsetof(dring, tick), 64);
+}
+/* true when a ring of HarmonyOS 7 played into to */
+static bool ring_take(int16_t *to, int frames, int channels) {
+    in_ring[PLAY]++;
+    mring *m = rings[PLAY]; bool used = false;
+    if (m && !m->r->dead) {
+        dring *r = m->r; used = true;
+        uint32_t skips = atomic_load((_Atomic uint32_t *)&r->skips);
+        if (skips != m->skips) { m->skips = skips; atomic_store((_Atomic uint32_t *)&r->rd, atomic_load((_Atomic uint32_t *)&r->skip)); }   /* the driver threw away what was queued */
+        uint32_t rd = r->rd, have = atomic_load((_Atomic uint32_t *)&r->wr) - rd, n = MIN(have, (uint32_t)frames);
+        for (uint32_t i = 0; i < n && to; i++) {
+            const uint8_t *f = m->data + (size_t)((rd + i) % r->cap) * (size_t)m->fb;
+            for (int c = 0; c < channels; c++) to[(size_t)i * channels + c] = (int16_t)(sample(f + (size_t)MIN(c, m->channels - 1) * (m->fb / m->channels), m->fmt) * volume[PLAY] / 100);
+        }
+        if (to) memset(to + (size_t)n * channels, 0, (size_t)(frames - (int)n) * (size_t)channels * 2);
+        atomic_store((_Atomic uint32_t *)&r->rd, rd + n);
+        r->hw = (uint32_t)(m->rate / 100);              /* about 10 ms more in iOS's own buffer */
+        if (n) ring_moved(m);
+    }
+    in_ring[PLAY]--;
+    return used;
+}
+static bool ring_give(const int16_t *from, int frames, int channels) {
+    in_ring[RECORD]++;
+    mring *m = rings[RECORD]; bool used = false;
+    if (m && !m->r->dead) {
+        dring *r = m->r; used = true;
+        uint32_t wr = r->wr, room = r->cap - (wr - atomic_load((_Atomic uint32_t *)&r->rd)), n = MIN(room, (uint32_t)frames);
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t *f = m->data + (size_t)((wr + i) % r->cap) * (size_t)m->fb;
+            for (int c = 0; c < m->channels; c++) put_sample(f + (size_t)c * (m->fb / m->channels), m->fmt, from ? (int16_t)(from[(size_t)i * channels + MIN(c, channels - 1)] * volume[RECORD] / 100) : 0);
+        }
+        atomic_store((_Atomic uint32_t *)&r->wr, wr + n);
+        if (n) ring_moved(m);
+    }
+    in_ring[RECORD]--;
+    return used;
+}
+k_file *k_msh_sound_open(void *sock, int record, int rate, int channels, int fmt, int stride, int period, uint64_t *size) {
+    *size = 0;
+    if (rate < 8000 || rate > 192000 || channels < 1 || channels > 8 || fmt < 1 || fmt > 4 || stride != channels * (fmt == 1 ? 2 : fmt == 3 ? 3 : 4)) return NULL;
+    if (!turn) { k_say("msh: sound wanted, but the app has no audio unit"); }
+    uint32_t cap = (uint32_t)MAX(rate / 4, period * 4);            /* 250 ms */
+    uint64_t len = 4096 + ((uint64_t)cap * (uint64_t)stride + 4095) / 4096 * 4096;
+    k_file *f = k_shm_new(record ? "msh-microphone" : "msh-sound", len);
+    if (!f) return NULL;
+    mring *m = calloc(1, sizeof *m);
+    m->sock = sock, m->f = k_hold(f), m->r = k_shm_memory(f), m->data = (uint8_t *)m->r + 4096, m->rate = rate, m->channels = channels, m->fmt = fmt, m->fb = stride;
+    m->r->cap = cap, m->r->fill = (uint32_t)MAX(rate * 3 / 50, period * 2);       /* the driver keeps 60 ms queued */
+    lock(&l);
+    mring *old = atomic_exchange(&rings[record], m);
+    unlock(&l);
+    while (in_ring[record]) sched_yield();
+    if (old) { old->r->dead = 1; ring_moved(old); k_put(old->f); free(old); }
+    if (turn) turn(record, rate, MIN(channels, 2));
+    k_say("msh: a sound stream to %s, %d Hz, %d channels, format %d", record ? "record" : "play", rate, channels, fmt);
+    *size = len;
+    return f;
+}
+void k_msh_sound_gone(void *sock) {
+    for (int w = 0; w < 2; w++) {
+        lock(&l);
+        mring *m = rings[w];
+        if (m && m->sock == sock) atomic_store(&rings[w], NULL); else m = NULL;
+        unlock(&l);
+        if (!m) continue;
+        while (in_ring[w]) sched_yield();
+        m->r->dead = 1; ring_moved(m);
+        if (turn) turn(w, 0, MIN(m->channels, 2));
+        k_put(m->f); free(m);
+    }
 }
