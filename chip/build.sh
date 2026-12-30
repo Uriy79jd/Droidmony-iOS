@@ -53,7 +53,9 @@ T="-target aarch64-linux-musl -mcpu=generic -ffixed-x18 -mno-outline-atomics -O2
 LD="$zig ld.lld -shared --gc-sections --eh-frame-hdr --no-undefined --allow-shlib-undefined -z max-page-size=16384"
 compile() { # compile OUTDIR FLAGS... -- files: each source once, side by side
     local o=$1; shift; local flags=$1; shift
-    printf '%s\n' "$@" | xargs -P "$J" -I{} sh -c 'f={}; b=$(basename "$f" | tr . _); [ -s "'"$o"'/$b.o" ] && exit 0; case "$f" in *.cpp) C="'"$zig"' c++ $CXXF";; *) C="'"$zig"' cc";; esac; $C '"$flags"' -c "$f" -o "'"$o"'/$b.o" 2>"'"$o"'/$b.err" || { echo "chip: FAIL $f"; grep -m3 error "'"$o"'/$b.err"; exit 1; }'
+    # no xargs -I: the Mac's xargs limits what -I may build to 255 bytes, and the flags are longer
+    export CO="$o" CF="$flags" CZ="$zig" CXXF="${CXXF:-}"
+    printf '%s\n' "$@" | xargs -P "$J" -n 1 sh -c 'f=$1; b=$(basename "$f" | tr . _); [ -s "$CO/$b.o" ] && exit 0; case "$f" in *.cpp) C="$CZ c++ $CXXF";; *) C="$CZ cc";; esac; $C $CF -c "$f" -o "$CO/$b.o" 2>"$CO/$b.err" || { echo "chip: FAIL $f"; grep -m3 error "$CO/$b.err"; exit 1; }' _
 }
 
 # ---- HUKS' key engine (build_huks.sh) ----
