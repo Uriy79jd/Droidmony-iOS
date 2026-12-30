@@ -1,5 +1,5 @@
 # Puts an IPA that was built elsewhere (a Codemagic artifact link) up as this repo's Actions artifact, which GitHub hands out as a .zip,
-# so an iPhone saves it to Files instead of opening an installer. Kept 1 day (it holds HUAWEI's firmware). Started by hand.
+# so an iPhone saves it to Files instead of opening an installer. Started by hand.
 name: Relay IPA
 on:
   workflow_dispatch:
@@ -25,4 +25,3 @@ jobs:
           name: Droidmony-ipa
           path: Droidmony.ipa
           compression-level: 0
-          retention-days: 1

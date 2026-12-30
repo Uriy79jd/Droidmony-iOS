@@ -1,6 +1,6 @@
 # Droidmony for iPhone on GitHub Actions (free macOS minutes for a public repo): the same steps as codemagic.yaml.
 # Unsigned IPA with HUAWEI's HarmonyOS 7 inside. The firmware is fetched from HUAWEI's server during the build and never stored in git.
-# Started by hand only (Actions tab -> Droidmony IPA -> Run workflow). The IPA is kept for 1 day as an artifact, since it holds HUAWEI's firmware.
+# Started by hand only (Actions tab -> Droidmony IPA -> Run workflow).
 name: Droidmony IPA
 on:
   workflow_dispatch:
@@ -60,4 +60,3 @@ jobs:
             Droidmony.ipa.sha256
             convert.log
           compression-level: 0
-          retention-days: 1
