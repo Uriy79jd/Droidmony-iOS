@@ -81,7 +81,7 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
         if (sig == SIGBUS) t->fault_sig = 11;       /* Apple's word for memory that is there but may not be touched so */
 #endif
         t->fault_code = sig == SIGSEGV && si->si_code == 1 ? 1 : sig == SIGTRAP || sig == SIGILL ? 1 : 2;
-        t->fault_at = (uint64_t)si->si_addr;
+        t->fault_at = (uint64_t)si->si_addr, t->fault_host_code = si->si_code;
         divert(t, uc);
         return;
     }

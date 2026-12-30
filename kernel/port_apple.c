@@ -89,6 +89,13 @@ void *k_port_reserve(uint64_t at, uint64_t len) {
     return (void *)a;
 }
 /* The great free and taken parts of the app's addresses, for the report. */
+const char *k_port_describe(uint64_t at) {          /* what the host allows at at, for a crash report */
+    static char line[120];
+    vm_address_t a = (vm_address_t)at; vm_size_t size = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS || a > at) snprintf(line, sizeof line, "nothing mapped");
+    else snprintf(line, sizeof line, "%#llx-%#llx prot %d max %d", (unsigned long long)a, (unsigned long long)(a + size), info.protection, info.max_protection);
+    return line;
+}
 void k_port_addresses(void) {
     char text[900]; size_t n = 0;
     uint64_t end = 0, whole = 0, longest = 0;

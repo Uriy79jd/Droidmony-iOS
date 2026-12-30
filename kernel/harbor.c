@@ -231,7 +231,8 @@ void harbor_list(char *text, size_t room) {
         uint64_t n = 0;
         if (p->mem) { k_lock_host(&p->mem->l); for (int i = 0; i < p->mem->n; i++) if ((p->mem->r[i].prot & 2) && !p->mem->r[i].shared) n += p->mem->r[i].len; k_unlock_host(&p->mem->l); }
         at += (size_t)snprintf(text + at, room - at, "%5d %5d %3d threads %6llu MB %s %s%s\n", p->pid, p->ppid, p->nthreads, (unsigned long long)n >> 20, p->zombie ? "Z" : " ", p->comm, p->cmdline && p->cmdline_len > 1 ? "" : "");
-        if (k_verbose) for (k_thread *t = p->threads; t && at < room; t = t->next) at += (size_t)snprintf(text + at, room - at, "        %d %s: %s %llu(%#llx, %#llx)\n", t->tid, t->name, t->in_kernel ? "in call" : "running, last", (unsigned long long)t->last_call, (unsigned long long)t->x0, (unsigned long long)t->r.x[1]);
+        if (k_verbose || (k_trace_name && !strncmp(k_trace_name, p->comm, 15)))
+            for (k_thread *t = p->threads; t && at < room; t = t->next) at += (size_t)snprintf(text + at, room - at, "        %d %s: %s %llu(%#llx, %#llx) pc %#llx lr %#llx\n", t->tid, t->name, t->in_kernel ? "in call" : "running, last", (unsigned long long)t->last_call, (unsigned long long)t->x0, (unsigned long long)t->r.x[1], (unsigned long long)t->r.pc, (unsigned long long)t->r.x[30]);
     }
     k_unlock_host(&k_tasks);
 }

@@ -75,7 +75,7 @@ struct k_thread {
     /* ---- */
     int held;                               /* locks */
     jmp_buf *bad_address;                   /* where to go on when memory of the program turns out not to be there */
-    int fault_sig, fault_code; uint64_t fault_at;
+    int fault_sig, fault_code, fault_host_code; uint64_t fault_at;
     k_process *proc;
     int tid;
     pthread_t host;
@@ -363,7 +363,9 @@ uint64_t k_port_top(void);
 extern const bool k_port_new_code;         /* may programs make machine code while they run? not on iOS; the test machine is faster with it */
 extern const bool k_port_new_code;         /* may programs make machine code while they run? Not on iOS; elsewhere it makes trying things faster */
 void *k_port_reserve(uint64_t at, uint64_t len);     /* exactly there if at is not 0; NULL if something is there. No access yet */
-void k_port_addresses(void);                /* says which great parts are free */
+void k_port_addresses(void);
+const char *k_port_describe(uint64_t at);
+void k_check_memory(k_memory *m);              /* says where the host allows less than the list of m says: a crash report */  /* the host's view of an address, for crash reports */                /* says which great parts are free */
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len);
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len);
 int64_t k_port_shm_new(uint64_t size);      /* a handle */

@@ -55,6 +55,18 @@ void *k_port_reserve(uint64_t at, uint64_t len) {
     return q;
 }
 void k_port_addresses(void) { }
+const char *k_port_describe(uint64_t at) {          /* the host's line of /proc/self/maps for at (one thread at a time: a crash report) */
+    static char line[200]; char b[256];
+    snprintf(line, sizeof line, "nothing mapped");
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return line;
+    while (fgets(b, sizeof b, f)) {
+        unsigned long long a, e;
+        if (sscanf(b, "%llx-%llx", &a, &e) == 2 && at >= a && at < e) { b[strcspn(b, "\n")] = 0; snprintf(line, sizeof line, "%s", b); break; }
+    }
+    fclose(f);
+    return line;
+}
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) {
     return mmap((void *)at, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, packs[pack], (off_t)off) != MAP_FAILED;
 }

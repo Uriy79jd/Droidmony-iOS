@@ -93,6 +93,32 @@ void k_region_name(uint64_t at, uint64_t len, const char *name) {
     unlock(&m->l);
 }
 
+#ifdef __linux__
+void k_check_memory(k_memory *m) {
+    FILE *f = fopen("/proc/self/maps", "r"); char b[256]; int said = 0;
+    if (!f) return;
+    lock(&m->l);
+    while (fgets(b, sizeof b, f) && said < 12) {
+        unsigned long long a, e; char p[5];
+        if (sscanf(b, "%llx-%llx %4s", &a, &e, p) != 3) continue;
+        for (int i = first_after(m, a); i < m->n && m->r[i].at < e; i++) {
+            const k_region *r = &m->r[i];
+            bool w = (r->prot & 2) && !(r->prot & 4), rd = r->prot & 1;
+            if ((w && p[1] != 'w') || (rd && p[0] != 'r')) {
+                b[strcspn(b, "\n")] = 0;
+                k_say("    host %s, but %#llx+%#llx %s is %d", b, (unsigned long long)r->at, (unsigned long long)r->len, r->name ? r->name : "", (int)r->prot);
+                said++;
+                break;
+            }
+        }
+    }
+    unlock(&m->l);
+    fclose(f);
+}
+#else
+void k_check_memory(k_memory *m) { (void)m; }
+#endif
+
 /* ---- room for the web engine ---- */
 /* Every program that shows web pages wants 8 GB of addresses in one piece, at a multiple of 8 GB, and ends itself without them. Once everything
  * runs, an iPhone app's addresses have free parts enough, but none as long as that. So a few are kept from the start, and taken back after use. */

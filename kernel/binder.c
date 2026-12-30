@@ -180,6 +180,20 @@ static void fail_call(call *c, uint32_t error, wakes *w) {     /* tell whoever w
     }
 }
 
+/* HARBOR_WATCH: the calls of the watched program, with the interface they are for (the first UTF-16 name in OpenHarmony's parcel), and the
+ * first word of each answer (most often the error code). */
+static void watch_call(const k_process *me, const bproc *to, const struct tr *d, uint64_t at, bool reply) {
+    char name[80] = ""; size_t o = 0;
+    const uint8_t *x = (const uint8_t *)at;
+    for (uint64_t i = 0; i + 1 < d->data_n && i < 512 && o < sizeof name - 1; i += 2) {
+        uint16_t c = (uint16_t)(x[i] | x[i + 1] << 8);
+        if (c >= 32 && c < 127) name[o++] = (char)c; else if (o >= 4) break; else o = 0;
+    }
+    name[o >= 4 ? o : 0] = 0;
+    int32_t first = 0; if (d->data_n >= 4) memcpy(&first, x, 4);
+    k_say("binder: %s %s[%d] -> %s[%d] code %u flags %#x, %llu bytes, %s %d", reply ? "answer" : "call", me->comm, me->pid, to->p ? to->p->comm : "?", to->pid,
+          d->code, d->flags, (unsigned long long)d->data_n, *name ? name : "first word", first);
+}
 /* Why a call fails, while there are not too many: the programs only see that it does. */
 static void refused(const char *why, uint64_t what, const bproc *p, const bproc *to, const struct tr *d) {
     static _Atomic int told;
@@ -220,6 +234,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
     unlock(&L);
     bool ok = b && k_copy((void *)b->at, (void *)d->data, d->data_n) && k_copy((void *)(b->at + data), (void *)d->off, d->off_n);
     if (!b) k_say("binder: no room in %s[%d] for %llu bytes from %s[%d]", to->p->comm, to->pid, (unsigned long long)(data + offs), me->comm, me->pid);
+    if (b && ok && k_trace_name && (!strncmp(k_trace_name, me->comm, 15) || (to->p && !strncmp(k_trace_name, to->p->comm, 15)))) watch_call(me, to, d, b->at, reply);
     c = calloc(1, sizeof *c);
     c->code = d->code, c->flags = d->flags, c->pid = me->pid, c->uid = me->euid, c->reply = reply, c->from_p = p;
     c->token = kt->token, c->first_token = kt->first_token;

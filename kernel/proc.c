@@ -191,6 +191,16 @@ static void say_end(k_thread *t, int sig, const int64_t info[4]) {
     char pc[300], lr[300];
     describe(t->proc, t->r.pc, pc, sizeof pc), describe(t->proc, t->r.x[30], lr, sizeof lr);
     k_say("%s[%d/%d %s] ended by signal %d (code %lld, address %#llx) at %s, from %s", t->proc->comm, t->proc->pid, t->tid, t->name, sig, (long long)info[0], (unsigned long long)info[3], pc, lr);
+    if (sig == 11 || sig == 7) {                            /* where it wanted to go: whose, and what the host allows there */
+        k_region r; char what[300];
+        describe(t->proc, info[3], what, sizeof what);
+        bool ours = k_region_find(t->proc->mem, (uint64_t)info[3], &r);
+        k_say("    address %s: %s, prot %d here; host: %s (its code %d)", what, ours ? "listed" : "not listed", ours ? (int)r.prot : -1, k_port_describe((uint64_t)info[3]), t->fault_host_code);
+        for (int i = 0; i < 31 && !k_verbose; i += 4)
+            k_say("    x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)t->r.x[i], (unsigned long long)t->r.x[i + 1], (unsigned long long)t->r.x[i + 2], i + 3 < 31 ? (unsigned long long)t->r.x[i + 3] : 0ull);
+        k_say("    sp %016llx", (unsigned long long)t->r.sp);
+        k_check_memory(t->proc->mem);
+    }
     uint64_t fp = t->r.x[29], rec[2];
     for (int i = 0; i < 24 && fp && fp % 8 == 0 && k_copy(rec, (void *)fp, 16) && rec[1]; i++) {
         describe(t->proc, rec[1], pc, sizeof pc);
