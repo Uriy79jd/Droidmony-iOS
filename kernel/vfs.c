@@ -367,7 +367,7 @@ static void host_close(k_file *f) {
 /* fs-verity, as HarmonyOS' code signing asks for it: BMS installs no app (not even SceneBoard, so no user can be made) unless installd may turn
  * on fs-verity or HUAWEI's code signing for the app's files (FS_IOC_ENABLE_VERITY, FS_IOC_ENABLE_CODE_SIGN, both 'f' with data for the kernel).
  * The pages are not checked here: the iPhone runs only what is signed into the app anyway. */
-static int64_t host_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
+int64_t k_verity_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
     uint32_t c = (uint32_t)cmd, type = c >> 8 & 0xFF, nr = c & 0xFF, dir = c >> 30;
     if (type == 'f' && dir == 1 && (nr == 133 || (nr >= 200 && nr <= 210))) return 0;
     /* FS_IOC_GETFLAGS: code signing asks it first (IsFsVerityEnabled) and gives up on the file (CS_ERR_FILE_INVALID, -256, every app's
@@ -376,7 +376,7 @@ static int64_t host_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
     if (type == 'f' && dir == 1 && nr == 2) return 0;      /* FS_IOC_SETFLAGS: taken as done */
     return -L_ENOTTY;
 }
-const k_ops k_host_ops = { .name = "file", .read = host_read, .write = host_write, .seek = host_seek, .stat = host_file_stat, .close = host_close, .ioctl = host_ioctl };
+const k_ops k_host_ops = { .name = "file", .read = host_read, .write = host_write, .seek = host_seek, .stat = host_file_stat, .close = host_close, .ioctl = k_verity_ioctl };
 
 /* ---- folders ---- */
 typedef struct { char *name; char kind; } k_dirent;

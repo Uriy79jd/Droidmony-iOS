@@ -597,7 +597,7 @@ static int64_t program_read(k_file *f, void *to, uint64_t n, int64_t at) {
     return (int64_t)n;
 }
 static void program_stat(k_file *f, struct l_stat *s) { const k_program *g = f->p; s->mode = 0100755, s->size = (int64_t)f->size, s->ino = 0x100000 + ((uint64_t)g & 0xFFFFFFFF) / 16; }
-const k_ops k_program_ops = { .name = "program", .read = program_read, .seek = shm_seek, .stat = program_stat };
+const k_ops k_program_ops = { .name = "program", .read = program_read, .seek = shm_seek, .stat = program_stat, .ioctl = k_verity_ioctl };   /* an app's libraries are checked by code signing too */
 
 /* ---- fork ----
  * What a process has while a copy of it, or the one it was copied from, uses the same addresses (share.c). */

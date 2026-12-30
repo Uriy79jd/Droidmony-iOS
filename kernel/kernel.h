@@ -203,6 +203,7 @@ int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t prot);
 int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64_t to);
 bool k_region_find(k_memory *m, uint64_t at, k_region *out);
 bool k_heal(k_memory *m, uint64_t at);
+int64_t k_verity_ioctl(k_file *f, uint64_t cmd, uint64_t arg);   /* vfs.c: fs-verity's questions, for files and programs */
 void k_region_add(k_memory *m, uint64_t at, uint64_t len, int prot, const char *name);
 void k_region_name(uint64_t at, uint64_t len, const char *name);
 const k_inside *k_inside_at(k_file *f, uint64_t off);
