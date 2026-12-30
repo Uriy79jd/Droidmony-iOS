@@ -121,7 +121,19 @@ int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value) {
     k_process *me = k_self() ? PROC : NULL;
     int64_t info[4] = { code, me ? me->pid | (int64_t)me->uid << 32 : 0, (int64_t)value, 0 };
     int64_t r = -L_ESRCH;
-    if (sig == 6 && me && k_verbose && (pid == me->pid || (pid <= 0 && tid == k_self()->tid))) k_say_where("raises SIGABRT");   /* an abort: from where */
+    if (sig == 6 && me && k_verbose && (pid == me->pid || (pid <= 0 && tid == k_self()->tid))) {     /* an abort: from where, and the words near */
+        k_say_where("raises SIGABRT");
+        k_thread *t = k_self(); uint64_t w, last = 0; int shown = 0;
+        for (uint64_t at = t->r.sp & ~7ull; at < t->r.sp + 8192 && shown < 24; at += 8) {
+            char b[200]; int n = 0;
+            if (!k_copy(&w, (void *)at, 8)) break;
+            if (w < 0x10000 || w == last || !k_copy(b, (void *)w, sizeof b - 1)) continue;
+            while (n < (int)sizeof b - 1 && b[n] >= 32 && b[n] < 127) n++;
+            if (n < 16) continue;
+            b[n] = 0, last = w, shown++;
+            k_say("    text on the stack: %s", b);
+        }
+    }
     if (sig == 9 && me && pid != me->pid && k_verbose) k_say("%s[%d] kills %d (thread %d)", me->comm, me->pid, pid, tid);  /* who ends whom (apps killed before they say anything) */
     lock(&k_tasks);
     int group = pid == 0 ? me->pgid : pid < -1 ? -pid : 0;

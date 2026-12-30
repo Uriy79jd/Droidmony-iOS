@@ -313,6 +313,12 @@ int k_syscall(k_thread *t) {
     k_process *p = t->proc;
     bool watched = k_trace_name && (!strncmp(k_trace_name, t->name, 15) || !strncmp(k_trace_name, p->comm, 15));
     if ((k_verbose > 1 || watched) && nr != 98 && nr != 113 && nr != 64) k_say("%s[%d/%d] call %llu(%#llx, %#llx, %#llx, %#llx) = %lld", p->comm, p->pid, t->tid, (unsigned long long)nr, (unsigned long long)t->x0, (unsigned long long)t->r.x[1], (unsigned long long)t->r.x[2], (unsigned long long)t->r.x[3], (long long)r);
+    if (watched && (nr == 56 || nr == 48 || nr == 79 || nr == 78 || nr == 34 || nr == 35 || nr == 439)) {     /* the path too */
+        char path[256]; size_t n = 0;
+        while (n < sizeof path - 1 && k_copy(path + n, (char *)t->r.x[1] + n, 1) && path[n]) n++;
+        path[n] = 0;
+        k_say("%s[%d/%d]     path %s", p->comm, p->pid, t->tid, path);
+    }
     bool began = p->replaced && (nr == 221 || nr == 281) && !r;
     if (began) p->replaced = false;
     /* The usual way: nothing waits. */
