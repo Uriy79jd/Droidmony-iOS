@@ -103,7 +103,6 @@ uint32_t k_port_name_server(void) {
     if (f) fclose(f);
     return r;
 }
-#endif
 
 /* The security chip's keys on the Linux test machine: OpenSSL's command line (chip.c). The iPhone uses Security.framework (port_apple.c). */
 static bool run_quiet(const char *cmd) { char c[1600]; snprintf(c, sizeof c, "%s >/dev/null 2>&1", cmd); return system(c) == 0; }
@@ -142,3 +141,4 @@ bool k_port_chip_sign(k_chip_key *k, int kind, const uint8_t *msg, size_t len, u
     unlink(m), unlink(s); return ok;
 }
 void k_port_chip_free(k_chip_key *k) { if (k->path[0]) unlink(k->path); k->path[0] = 0; }
+#endif
