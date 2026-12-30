@@ -1,0 +1,54 @@
+# Droidmony for iPhone: an unsigned IPA with HUAWEI's HarmonyOS 7 (Pura 70 Pro+) inside, for sideloading.
+# The firmware is fetched from HUAWEI's server during the build and never stored in git. Everything executable in it is rewrapped as code
+# signed with the app (convert/pack_hmos.py); there is no download and no JIT at run time.
+#
+# Order: the app is compiled first (a minute), so a mistake in it costs little; then the firmware (about 7 GB) is fetched, unpacked, converted
+# and bundled. The free plan has few macOS minutes: start builds by hand.
+workflows:
+  ipa:
+    name: Droidmony iOS IPA (firmware inside)
+    instance_type: mac_mini_m2
+    max_build_duration: 70
+    environment:
+      xcode: 27.2
+      vars:
+        FIRMWARE: pura70-7.0.0.107
+    scripts:
+      - name: Compile the app (fails fast)
+        script: |
+          set -euo pipefail
+          mkdir -p empty/files && touch empty/index empty/data.bin
+          BUILD="${BUILD_NUMBER:-0} (${CM_COMMIT:0:7})" NUMBER="${BUILD_NUMBER:-1}" bash app/build.sh empty out
+          xcrun vtool -show-build out/Harbor.app/Harbor | head -20
+      - name: Python with numpy
+        script: |
+          python3 -m venv "$HOME/py" && "$HOME/py/bin/pip" -q install numpy
+      - name: Fetch HarmonyOS 7 from HUAWEI and take it apart
+        script: |
+          set -euo pipefail
+          df -h "$HOME" | tail -1
+          PYTHON="$HOME/py/bin/python" bash firmware/prepare.sh "$HOME/fw"
+          df -h "$HOME" | tail -1
+      - name: Rewrap every program as signed code
+        script: |
+          set -euo pipefail
+          "$HOME/py/bin/python" convert/pack_hmos.py "$HOME/fw/stock" "$HOME/fw/packs" | tee convert.log
+          rm -rf "$HOME/fw/stock"
+          ls -la "$HOME/fw/packs" | head -40; du -sh "$HOME/fw/packs"
+      - name: Put the IPA together
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_EXPORT_DIR" Payload
+          cp "$HOME/fw/packs/files/.droidmony/convert-report.txt" "$CM_EXPORT_DIR/convert-report.txt"
+          python3 app/bundle.py "$HOME/fw/packs" out/Harbor.app
+          rm -rf "$HOME/fw/packs"
+          mv out/Harbor.app Payload/Droidmony.app
+          du -sh Payload
+          # Unsigned: the sideloading tool signs the app and every framework (the packs) with the user's own certificate.
+          zip -qry -1 Droidmony.ipa Payload
+          ls -la Droidmony.ipa
+          shasum -a 256 Droidmony.ipa | tee Droidmony.ipa.sha256
+    artifacts:
+      - Droidmony.ipa
+      - Droidmony.ipa.sha256
+      - convert.log
