@@ -1,0 +1,298 @@
+// convert/pack_hmos.py in C++, for the phone (and the Linux test machine): the same index, data.bin, packs and files/ from the same tree.
+//   hmos [--linux] [--move] [--jobs N] STOCK OUT     (main() only with -DHMOS_MAIN; the app calls hmos_pack())
+// --move moves the plain files from STOCK into OUT/files instead of copying them (the phone has no room for two copies).
+#include "hmos.h"
+#include "image.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace conv;
+
+static const char *PARTS[] = { "system", "vendor", "chip_prod", "sys_prod", "cust", ".droidmony" };
+static const char *SKIP_PREFIXES[] = { "/vendor/firmware/", "/vendor/modem/", "/chip_prod/ta/", "/vendor/anco_spec/", "/chip_prod/anco_spec/" };
+static const char *SKIP_NAMES[] = { "super_cache" };
+static const char *LEFT_OUT[] = { "libthread_sampler.z.so" };
+
+static bool starts(const std::string &s, const std::string &p) { return s.compare(0, p.size(), p) == 0; }
+static bool ends(const std::string &s, const std::string &e) { return s.size() >= e.size() && !s.compare(s.size() - e.size(), e.size(), e); }
+static std::vector<std::string> split(const std::string &s, char c) { std::vector<std::string> v; size_t a = 0; for (;;) { size_t b = s.find(c, a); v.push_back(s.substr(a, b - a)); if (b == std::string::npos) return v; a = b + 1; } }
+
+static bool read_file(const std::string &p, bytes &out, size_t most = SIZE_MAX) {
+    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    struct stat s; if (fstat(fd, &s)) { close(fd); return false; }
+    size_t n = std::min<size_t>((size_t)s.st_size, most); out.resize(n);
+    size_t got = 0; while (got < n) { ssize_t k = read(fd, out.data() + got, n - got); if (k <= 0) break; got += (size_t)k; }
+    close(fd); out.resize(got); return true;
+}
+static bool write_all(int fd, const void *p, size_t n) { const uint8_t *b = (const uint8_t *)p; while (n) { ssize_t k = write(fd, b, n); if (k <= 0) { if (k < 0 && errno == EINTR) continue; return false; } b += k; n -= (size_t)k; } return true; }
+static void mkdirs(const std::string &p) {
+    std::string s; for (auto &part : split(p, '/')) { s += part; if (!s.empty()) mkdir(s.c_str(), 0755); s += "/"; }
+}
+static bool is_dir(const std::string &p) { struct stat s; return !lstat(p.c_str(), &s) && S_ISDIR(s.st_mode); }
+static bool copy_file(const std::string &from, const std::string &to, bool move) {
+    if (move && !rename(from.c_str(), to.c_str())) return true;
+    bytes b; if (!read_file(from, b)) return false;
+    int fd = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) return false;
+    bool ok = write_all(fd, b.data(), b.size()); close(fd);
+    if (ok && move) unlink(from.c_str());
+    return ok;
+}
+static std::string octal(unsigned m) { char b[16]; snprintf(b, sizeof b, "%o", m); return b; }
+
+// os.walk(top) with folders sorted, as pack_hmos.py walks: calls dir(rel, folders&, names) and lets it empty folders to skip them
+static void walk(const std::string &source, const std::string &rel, const std::function<bool(const std::string &, std::vector<std::string> &, std::vector<std::string> &)> &visit) {
+    std::string full = source + "/" + rel;
+    DIR *d = opendir(full.c_str()); if (!d) return;
+    std::vector<std::string> folders, names;
+    while (struct dirent *e = readdir(d)) {
+        std::string n = e->d_name; if (n == "." || n == "..") continue;
+        struct stat s; if (lstat((full + "/" + n).c_str(), &s)) continue;
+        if (S_ISDIR(s.st_mode)) folders.push_back(n);
+        else if (S_ISLNK(s.st_mode)) { struct stat t; if (!stat((full + "/" + n).c_str(), &t) && S_ISDIR(t.st_mode)) folders.push_back(n); else names.push_back(n); }
+        else names.push_back(n);
+    }
+    closedir(d);
+    std::sort(folders.begin(), folders.end());
+    if (!visit(rel, folders, names)) return;
+    for (auto &f : folders) {
+        struct stat s; if (lstat((full + "/" + f).c_str(), &s) || S_ISLNK(s.st_mode)) continue;      // os.walk does not follow links
+        walk(source, rel + "/" + f, visit);
+    }
+}
+
+bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
+    auto began = std::chrono::steady_clock::now();
+    const std::string &source = o.source, &out = o.out;
+    const Target &target = o.linux_target ? LINUX : APPLE;
+    std::vector<std::string> skip(std::begin(SKIP_PREFIXES), std::end(SKIP_PREFIXES));
+    for (auto &p : o.test_skip) if (!p.empty()) skip.push_back(p);
+    mkdirs(out + "/files");
+    struct Program { std::string name, full; bytes raw; bool have_raw = false; };
+    std::vector<Program> programs; std::vector<std::string> index, packed, notes;
+    std::map<std::string, std::string> plain, modes;
+    auto tell = [&](const std::string &s) { if (o.progress) o.progress(s); };
+    for (const char *part : PARTS) {
+        if (!is_dir(source + "/" + part)) continue;
+        walk(source, part, [&](const std::string &rel, std::vector<std::string> &folders, std::vector<std::string> &names) {
+            std::string base = rel.substr(rel.rfind('/') + 1);
+            for (const char *s : SKIP_NAMES) if (base == s) { folders.clear(); return false; }
+            std::string r = "/" + rel + "/";
+            bool skipped = false;
+            for (auto &s : skip) if (starts(r, s)) skipped = true;
+            if (skipped) {
+                bool kept = r == "/system/app/";
+                for (auto &a : o.test_apps) if (starts(r, "/system/app/" + a + "/")) kept = true;
+                if (!kept) { folders.clear(); return false; }
+            }
+            mkdirs(out + "/files/" + rel);
+            index.push_back("D /" + rel);
+            std::sort(names.begin(), names.end());
+            for (auto &name : names) {
+                std::string full = source + "/" + rel + "/" + name;
+                bool left = false; for (const char *l : LEFT_OUT) if (name == l) left = true;
+                struct stat s; if (left || lstat(full.c_str(), &s) || S_ISLNK(s.st_mode)) continue;
+                bytes head; read_file(full, head, 20);
+                std::string hn = "/" + rel + "/" + name;
+                if (head.size() >= 4 && !memcmp(head.data(), "\x7f" "ELF", 4) && (ends(full, "arkcompiler/stub.an") || is_program(head.data(), head.size()))) {
+                    programs.push_back({ hn, full }); continue;
+                }
+                plain[hn] = full;
+                if (ends(name, ".hap") || ends(name, ".hsp")) {
+                    try {
+                        inside(full, [&](Inside &i) {
+                            std::string pname = hn + "!/" + i.filename;
+                            char line[64]; snprintf(line, sizeof line, " %llu %zu %llx ", (unsigned long long)i.at, i.raw.size(), (unsigned long long)mark(i.raw));
+                            packed.push_back("I " + hn + line + pname);
+                            Program p{ pname, "" }; p.raw = std::move(i.raw); p.have_raw = true;
+                            programs.push_back(std::move(p));
+                        });
+                    } catch (std::exception &e) { notes.push_back("package not looked into: " + hn + ": " + e.what()); }
+                }
+            }
+            return true;
+        });
+        tell(std::string("looked through ") + part);
+    }
+    // Harbor's settings, and full volume as default (pack_hmos.py "ours")
+    std::string tmp = out + "/.tmp"; mkdirs(tmp);
+    struct Ours { std::string name, mine, mode; };
+    std::vector<Ours> ours;
+    { std::string s = tmp + "/droidmony.para"; if (!copy_file(o.droidmony_para, s, false)) { why = "no droidmony.para"; return false; } ours.push_back({ "system/etc/param/ohos_const/droidmony.para", s, "500" }); }
+    {
+        std::string volumes = "system/etc/audio/audio_volume_config.xml"; bytes b;
+        if (read_file(source + "/" + volumes, b)) {
+            std::string raw(b.begin(), b.end()), text, res;
+            for (size_t i = 0; i < raw.size(); i++) {           // Python reads text with universal newlines: \r\n and \r become \n
+                if (raw[i] == '\r') { text += '\n'; if (i + 1 < raw.size() && raw[i + 1] == '\n') i++; } else text += raw[i];
+            }
+            // re.subn(r'(maxidx="(\d+)" defaultidx=)"\d+"', r'\1"\2"'): every default level becomes the highest
+            size_t times = 0, p = 0;
+            auto digits = [&](size_t at) { size_t e = at; while (e < text.size() && isdigit((unsigned char)text[e])) e++; return e; };
+            for (;;) {
+                size_t m = text.find("maxidx=\"", p);
+                if (m == std::string::npos) { res += text.substr(p); break; }
+                size_t a = m + 8, ae = digits(a);
+                const std::string mid = "\" defaultidx=\"";
+                bool ok = ae > a && !text.compare(ae, mid.size(), mid);
+                size_t c = ae + mid.size(), ce = ok ? digits(c) : c;
+                ok = ok && ce > c && ce < text.size() && text[ce] == '"';
+                if (!ok) { res += text.substr(p, m + 1 - p); p = m + 1; continue; }
+                res += text.substr(p, c - p) + text.substr(a, ae - a) + "\"";
+                p = ce + 1; times++;
+            }
+            if (times) {
+                std::string v = tmp + "/volume.xml"; int fd = open(v.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                write_all(fd, res.data(), res.size()); close(fd);
+                ours.push_back({ volumes, v, "644" });
+            }
+        }
+    }
+    for (auto &x : ours) {
+        std::string dir = x.name.substr(0, x.name.rfind('/'));
+        if (!is_dir(out + "/files/" + dir)) { mkdirs(out + "/files/" + dir); index.push_back("D /" + dir); }
+        plain["/" + x.name] = x.mine; modes["/" + x.name] = x.mode;
+    }
+    // the programs: converted by several threads, written in order
+    std::vector<std::string> kept_as_files, left_out_libs;
+    std::map<std::string, std::string> seen;
+    int pk = -1; uint64_t at = 0; int n = 0; uint64_t data_at = 0;
+    int data = open((out + "/data.bin").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (data < 0) { why = "cannot write data.bin"; return false; }
+    auto pack_name = [&](int k) { return out + "/pack" + std::to_string(k) + (o.linux_target ? ".bin" : ".dylib"); };
+    auto finish = [&]() -> bool {
+        if (pk < 0) return true;
+        bool ok = true;
+        if (!o.linux_target) {
+            bytes head, link; dylib("pack" + std::to_string(n) + ".dylib", at, head, link);
+            ok = write_all(pk, link.data(), link.size()) && pwrite(pk, head.data(), head.size(), 0) == (ssize_t)head.size();
+        }
+        close(pk); pk = -1; return ok;
+    };
+    size_t total = programs.size(), next = 0, done_n = 0;
+    std::vector<Made> results(total); std::vector<char> ready(total, 0);
+    std::mutex lock; std::condition_variable cv; std::atomic<bool> stop{ false };
+    size_t window = std::max(8, o.jobs * 4);
+    auto worker = [&]() {
+        for (;;) {
+            size_t i;
+            { std::unique_lock<std::mutex> g(lock); cv.wait(g, [&] { return stop || next >= total || next < done_n + window; }); if (stop || next >= total) return; i = next++; }
+            Made m; bytes raw;
+            if (programs[i].have_raw) raw = std::move(programs[i].raw);
+            else if (!read_file(programs[i].full, raw)) { m.why = "cannot read"; }
+            if (m.why.empty()) {
+                try { m = convert(raw, programs[i].full, target); }      // a library of a package goes by a name that is no path, as in Python (a temporary copy)
+                catch (std::exception &e) { m = Made(); m.why = e.what(); }
+            }
+            { std::lock_guard<std::mutex> g(lock); results[i] = std::move(m); ready[i] = 1; }
+            cv.notify_all();
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int k = 0; k < std::max(1, o.jobs); k++) threads.emplace_back(worker);
+    bool failed = false;
+    for (size_t i = 0; i < total && !failed; i++) {
+        Made m;
+        { std::unique_lock<std::mutex> g(lock); cv.wait(g, [&] { return ready[i] != 0; }); m = std::move(results[i]); done_n = i + 1; }
+        cv.notify_all();
+        const std::string &name = programs[i].name;
+        if (!m.program) {
+            std::string w = m.why.empty() ? "not a program" : m.why;
+            if (name.find("!/") != std::string::npos) {
+                left_out_libs.push_back(name + ": " + w);
+                std::string tailn = " " + name;
+                packed.erase(std::remove_if(packed.begin(), packed.end(), [&](const std::string &l) { return ends(l, tailn); }), packed.end());
+            } else { kept_as_files.push_back(name + ": " + w); plain[name] = programs[i].full; }
+            continue;
+        }
+        std::string key = sha256(m.code.data(), m.code.size(), m.start.data(), m.start.size());
+        auto it = seen.find(key);
+        if (it != seen.end()) { index.push_back("P " + name + " " + it->second); continue; }
+        if (pk < 0 || at + m.code.size() > MOST) {
+            bool had = pk >= 0;
+            if (!finish()) { why = "cannot write a pack"; failed = true; break; }
+            n = n + (had ? 1 : 0); at = 0;
+            pk = open(pack_name(n).c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (pk < 0) { why = "cannot make a pack"; failed = true; break; }
+            if (!o.linux_target) { bytes z(PAGE); write_all(pk, z.data(), z.size()); }
+        }
+        bytes pad(up(m.start.size()) - m.start.size());
+        if (!write_all(pk, m.code.data(), m.code.size()) || !write_all(data, m.start.data(), m.start.size()) || !write_all(data, pad.data(), pad.size())) { why = "cannot write (is the storage full?)"; failed = true; break; }
+        char line[160]; snprintf(line, sizeof line, "%d %llu %zu %llu %zu %llu %llu", n, (unsigned long long)at, m.code.size(), (unsigned long long)data_at, m.start.size(), (unsigned long long)m.span, (unsigned long long)m.entry);
+        seen[key] = line;
+        index.push_back("P " + name + " " + line);
+        at += m.code.size(); data_at += up(m.start.size());
+        if (o.progress && (i % 200 == 0 || i + 1 == total)) tell("converted " + std::to_string(i + 1) + " of " + std::to_string(total) + " programs");
+    }
+    { std::lock_guard<std::mutex> g(lock); stop = true; } cv.notify_all();
+    for (auto &t : threads) t.join();
+    if (failed) { close(data); finish(); return false; }
+    if (!finish()) { why = "cannot write the last pack"; return false; }
+    close(data);
+    size_t others = 0;
+    for (auto &p : plain) {
+        const std::string &name = p.first;
+        std::string to = out + "/files" + name;
+        struct stat s; if (stat(p.second.c_str(), &s)) { why = "missing " + p.second; return false; }
+        bool move = o.move && p.second.compare(0, tmp.size(), tmp) != 0;
+        if (!copy_file(p.second, to, move)) { why = "cannot copy " + name + " (is the storage full?)"; return false; }
+        auto m = modes.find(name);
+        index.push_back("F " + name + " " + std::to_string((long long)s.st_size) + " " + (m != modes.end() ? m->second : octal(s.st_mode & 0777)));
+        others++;
+    }
+    std::vector<std::string> links;
+    { bytes b; read_file(source + "/links.txt", b); std::string t(b.begin(), b.end());
+      for (auto &l : split(t, '\n')) { size_t a = l.find_first_not_of(" \t\r"), e = l.find_last_not_of(" \t\r"); if (a != std::string::npos) links.push_back("L " + l.substr(a, e - a + 1)); } }
+    {
+        std::string all; for (auto *v : { &index, &packed, &links }) for (auto &l : *v) { all += l; all += "\n"; }
+        int fd = open((out + "/index").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); write_all(fd, all.data(), all.size()); close(fd);
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    size_t converted = total - kept_as_files.size() - left_out_libs.size();
+    char first[256]; snprintf(first, sizeof first, "converted %zu of %zu programs into %d packs in %.0f s; %zu other files; %zu links", converted, total, n + 1, secs, others, links.size());
+    std::vector<std::string> rep = { first, "kept as plain files (not runnable on iOS): " + std::to_string(kept_as_files.size()) };
+    rep.insert(rep.end(), kept_as_files.begin(), kept_as_files.end());
+    rep.push_back("libraries in app packages left out: " + std::to_string(left_out_libs.size()));
+    rep.insert(rep.end(), left_out_libs.begin(), left_out_libs.end());
+    rep.insert(rep.end(), notes.begin(), notes.end());
+    report.clear(); for (auto &l : rep) { report += l; report += "\n"; }
+    mkdirs(out + "/files/.droidmony");
+    { int fd = open((out + "/files/.droidmony/convert-report.txt").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); write_all(fd, report.data(), report.size()); close(fd); }
+    { std::string l = "F /.droidmony/convert-report.txt " + std::to_string(report.size()) + " 644\n"; int fd = open((out + "/index").c_str(), O_WRONLY | O_APPEND); write_all(fd, l.data(), l.size()); close(fd); }
+    std::string rm = tmp; for (auto f : { "/droidmony.para", "/volume.xml" }) unlink((rm + f).c_str()); rmdir(rm.c_str());
+    return true;
+}
+
+#ifdef HMOS_MAIN
+int main(int argc, char **argv) {
+    HmosOptions o; std::vector<std::string> args;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--linux") o.linux_target = true; else if (a == "--move") o.move = true;
+        else if (a == "--jobs" && i + 1 < argc) o.jobs = atoi(argv[++i]); else args.push_back(a);
+    }
+    if (args.size() != 2) { fprintf(stderr, "hmos [--linux] [--move] [--jobs N] STOCK OUT\n"); return 2; }
+    o.source = args[0], o.out = args[1];
+    std::string here = argv[0]; here = here.substr(0, here.rfind('/') + 1);
+    const char *para = getenv("DROIDMONY_PARA"); o.droidmony_para = para ? para : here + "../../firmware/droidmony.para";
+    if (const char *s = getenv("DROIDMONY_TEST_SKIP")) o.test_skip = split(s, ',');
+    if (const char *s = getenv("DROIDMONY_TEST_APPS")) { for (auto &a : split(s, ',')) if (!a.empty()) o.test_apps.push_back(a); }
+    o.progress = [](const std::string &s) { fprintf(stderr, "%s\n", s.c_str()); };
+    std::string report, why;
+    if (!hmos_pack(o, report, why)) { fprintf(stderr, "hmos: %s\n", why.c_str()); return 1; }
+    fputs(report.c_str(), stdout);
+    return 0;
+}
+#endif
