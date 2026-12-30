@@ -84,7 +84,17 @@ static int64_t broken_pipe(bool quiet) {
 static void show_log(const k_process *from, const char *d, size_t n) {
     uint16_t kind; memcpy(&kind, d + 2, 2);
     size_t tag = kind >> 10, at = 28;
-    if (!tag) return;
+    if (!tag) {                                         /* no tag in the header (a dictionary line): still show what is readable in it */
+        char text[600]; size_t o = 0;
+        for (size_t i = 28; i < n && o < sizeof text - 1; i++) {
+            unsigned char c = (unsigned char)d[i];
+            if (c >= 32 && c < 127) text[o++] = (char)c;
+            else if (o && text[o - 1] != ' ') text[o++] = ' ';
+        }
+        text[o] = 0;
+        k_say("log %s[%d] %c ?: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], text);
+        return;
+    }
     if (32 + tag <= n && d[32 + tag - 1] == 0 && (28 + tag > n || d[28 + tag - 1] != 0)) at = 32;
     if (at + tag > n) return;
     char text[600]; size_t o = 0;

@@ -370,6 +370,10 @@ static void host_close(k_file *f) {
 static int64_t host_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
     uint32_t c = (uint32_t)cmd, type = c >> 8 & 0xFF, nr = c & 0xFF, dir = c >> 30;
     if (type == 'f' && dir == 1 && (nr == 133 || (nr >= 200 && nr <= 210))) return 0;
+    /* FS_IOC_GETFLAGS: code signing asks it first (IsFsVerityEnabled) and gives up on the file (CS_ERR_FILE_INVALID, -256, every app's
+     * VERIFY_CODE_SIGNATURE failed) when it is refused. Files here count as having fs-verity on (FS_VERITY_FL), as Droidmony answers. */
+    if (type == 'f' && dir == 2 && nr == 1) { uint32_t fl = 0x100000; return k_copy((void *)arg, &fl, 4) ? 0 : -L_EFAULT; }
+    if (type == 'f' && dir == 1 && nr == 2) return 0;      /* FS_IOC_SETFLAGS: taken as done */
     return -L_ENOTTY;
 }
 const k_ops k_host_ops = { .name = "file", .read = host_read, .write = host_write, .seek = host_seek, .stat = host_file_stat, .close = host_close, .ioctl = host_ioctl };

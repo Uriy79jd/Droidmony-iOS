@@ -76,6 +76,7 @@ struct k_thread {
     int held;                               /* locks */
     jmp_buf *bad_address;                   /* where to go on when memory of the program turns out not to be there */
     int fault_sig, fault_code, fault_host_code; uint64_t fault_at;
+    uint64_t healed_at, healed_pc;          /* the last page put back as the kernel's list has it (k_heal), and where it was touched */
     k_process *proc;
     int tid;
     pthread_t host;
@@ -201,6 +202,7 @@ int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len);
 int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t prot);
 int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64_t to);
 bool k_region_find(k_memory *m, uint64_t at, k_region *out);
+bool k_heal(k_memory *m, uint64_t at);
 void k_region_add(k_memory *m, uint64_t at, uint64_t len, int prot, const char *name);
 void k_region_name(uint64_t at, uint64_t len, const char *name);
 const k_inside *k_inside_at(k_file *f, uint64_t off);

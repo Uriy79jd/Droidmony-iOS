@@ -73,6 +73,25 @@ bool k_region_find(k_memory *m, uint64_t at, k_region *out) {
     unlock(&m->l);
     return ok;
 }
+/* A fault where the kernel's list allows the access but the host does not: a host page (16 KiB on the iPhone, 4 KiB on Linux) left with less
+ * than the list says, by a part of it changed for a neighbour made for 4 KiB pages or a fork's copy put back. The page is given what every
+ * listed part of it allows, and the program goes on. Never where code is (it stays as signed), never twice in a row for the same place. */
+bool k_heal(k_memory *m, uint64_t at) {
+    uint64_t a = DOWN(at), b = a + PAGE;
+    int want = 0; bool listed = false;
+    lock(&m->l);
+    for (int i = first_after(m, a); i < m->n && m->r[i].at < b; i++) {
+        const k_region *r = &m->r[i];
+        if (r->prot & 4) { unlock(&m->l); return false; }
+        if (r->at <= at && at < r->at + r->len) listed = (r->prot & 3) != 0;
+        want |= (int)(r->prot & 3);
+    }
+    unlock(&m->l);
+    if (!listed || !want) return false;
+    if (mprotect((void *)a, PAGE, want)) return false;
+    k_say("%s[%d]: %#llx put back to %d as listed (the host allowed less)", PROC->comm, PROC->pid, (unsigned long long)a, want);
+    return true;
+}
 void k_region_add(k_memory *m, uint64_t at, uint64_t len, int prot, const char *name) {
     lock(&m->l);
     note(m, (k_region){ .at = at, .len = len, .prot = (uint32_t)prot, .name = strdup(name) });
@@ -200,23 +219,29 @@ static bool has_code(k_memory *m, const k_program *g, uint64_t at, uint64_t off,
 /* A part of a converted program: what a program would see mapping its file. The code comes from the signed library, data from data.bin. */
 static bool place_program(const k_program *p, uint64_t at, uint64_t len, uint64_t off, int prot, bool there) {
     uint64_t end = off + len, code = MIN(end, p->code_size), data = MIN(end, p->code_size + UP(p->data_size));
+    /* Never past the end of what was asked for: a part that starts inside a page (code_size made for 4 KiB pages) rounded up to whole 16 KiB
+     * would reach into the next mapping, zero it and take its rights away (seen as a heap whose first 12 KiB the host held read-only). */
+    const uint64_t stop = at + UP(len);
+#define FIT(n) MIN(UP(n), stop - at)
     if (off < code) {
         if (off % PAGE || (prot & PROT_WRITE)) {
-            if (!zero(at, UP(code - off), PROT_READ | PROT_WRITE)) return false;
+            if (!zero(at, FIT(code - off), PROT_READ | PROT_WRITE)) return false;
             k_port_read_code(p->pack, p->code_at + off, (void *)at, code - off);
-            if (!(prot & PROT_WRITE)) mprotect((void *)at, UP(code - off), PROT_READ);
+            if (!(prot & PROT_WRITE)) mprotect((void *)at, FIT(code - off), PROT_READ);
         } else if (there) ;                     /* the linker maps the whole file first, then each part of it at the same place again */
         else if (!k_port_code(at, p->pack, p->code_at + off, code - off)) return false;
         at += code - off, off = code;
     }
     if (off < data) {
         if (off % PAGE) {
-            if (!zero(at, UP(data - off), PROT_READ | PROT_WRITE) || !read_at(k_data_file, at, data - off, p->data_at + off - p->code_size)) return false;
+            if (!zero(at, FIT(data - off), PROT_READ | PROT_WRITE) || !read_at(k_data_file, at, data - off, p->data_at + off - p->code_size)) return false;
         } else if (mmap((void *)at, data - off, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, k_data_file, (off_t)(p->data_at + off - p->code_size)) == MAP_FAILED) { k_say("no data at %#llx+%#llx: %s", (unsigned long long)at, (unsigned long long)(data - off), strerror(errno)); return false; }
-        if (prot != (PROT_READ | PROT_WRITE)) mprotect((void *)at, UP(data - off), prot & (PROT_READ | PROT_WRITE));
+        if (prot != (PROT_READ | PROT_WRITE)) mprotect((void *)at, FIT(data - off), prot & (PROT_READ | PROT_WRITE));
         at += data - off, off = data;
     }
-    return off >= end || zero(at, UP(end - off), prot & (PROT_READ | PROT_WRITE));
+    bool ok = off >= end || zero(at, FIT(end - off), prot & (PROT_READ | PROT_WRITE));
+#undef FIT
+    return ok;
 }
 
 static bool place_host(int fd, uint64_t at, uint64_t len, uint64_t off, int prot, bool shared) {

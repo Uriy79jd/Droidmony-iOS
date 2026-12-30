@@ -324,7 +324,12 @@ int k_syscall(k_thread *t) {
 }
 
 int k_again(k_thread *t) {
-    if (t->fault_sig) { int s = t->fault_sig; t->fault_sig = 0; k_fault(t, s, t->fault_at, t->fault_code); }
+    if (t->fault_sig) {
+        int s = t->fault_sig; t->fault_sig = 0;
+        bool again = t->healed_at == DOWN(t->fault_at) && t->healed_pc == t->r.pc;
+        if (s == 11 && t->fault_code == 2 && !again && k_heal(t->proc->mem, t->fault_at)) t->healed_at = DOWN(t->fault_at), t->healed_pc = t->r.pc;
+        else t->healed_at = 0, k_fault(t, s, t->fault_at, t->fault_code);
+    }
     if (k_way_out(t, false, 0)) return 1;
     while (t->full) { k_port_full(t); if (k_way_out(t, false, 0)) return 1; }
     return 0;
