@@ -273,6 +273,14 @@ static bool wholly_owned(k_memory *m, uint64_t at, uint64_t len) {
     return at >= end;
 }
 
+static bool any_code(k_memory *m, uint64_t at, uint64_t len) {     /* does a program's code lie in [at, at + len)? */
+    lock(&m->l);
+    bool r = false;
+    for (int i = first_after(m, at); i < m->n && m->r[i].at < at + len && !r; i++) r = (m->r[i].prot & 4) != 0;
+    unlock(&m->l);
+    return r;
+}
+
 int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f, uint64_t off) {
     k_memory *m = PROC->mem;
     if (!len) return -L_EINVAL;
@@ -282,9 +290,13 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
     if (!anon && !f) return -L_EBADF;
     uint64_t in = fixed ? at % PAGE : 0;    /* a place that is only good for Linux's smaller pages */
     if (len == CHECKS && !p && anon && !fixed) len = MIN(len, k_port_top() >> 17);   /* the C library's table for checked jumps has two bytes for each 256 KB of all addresses there could be; it needs as many as there are */
+    uint64_t want = (len + 4095) & ~4095ull;    /* what Linux would map: whole small pages, no more */
     len = UP(len + in);
     uint64_t base = fixed ? at - in : 0;
-    if (in) {
+    /* Ending inside a host page whose rest is ours already (a library's RELRO shared from a memory file, ending where its .data begins on the
+     * same 16 KiB page): mapped whole, the file would cover the neighbour; it is copied in like a place made for small pages. */
+    bool tail = fixed && !in && !shared && !(p & 4) && want % PAGE && (anon || (f->ops != &k_program_ops && f->ops->read)) && wholly_owned(m, base, len) && !any_code(m, base, len);
+    if (in || tail) {
         if (shared || !wholly_owned(m, base, len)) return -L_EINVAL;
         /* The file is read before anything here changes: a refusal must leave the memory as it was. HUAWEI's loader shares a library's
          * relocated part (RELRO, its GOT) through a memory file this way, and goes on with what is there when the mapping fails; zeroed
@@ -292,14 +304,17 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         void *bytes = NULL; int64_t got = 0;
         if (!anon) {
             if (f->ops == &k_program_ops || !f->ops->read) return -L_EINVAL;
-            if (!(bytes = malloc(len - in))) return -L_ENOMEM;
-            got = f->ops->read(f, bytes, len - in, (int64_t)off);
+            if (!(bytes = malloc(want))) return -L_ENOMEM;
+            got = f->ops->read(f, bytes, want, (int64_t)off);
             if (got < 0) { free(bytes); return -L_EACCES; }
         }
         if (mprotect((void *)base, len, PROT_READ | PROT_WRITE)) { free(bytes); return -L_EINVAL; }
-        memset((void *)at, 0, len - in);
+        /* Only the pages asked for: the rest of the host's page is somebody else's (a RELRO shared this way ends where a library's .data and
+         * .bss begin; copied to the host page's end, the memory file's bytes landed on its locks: appspawn's children found a std::mutex
+         * of libsecurity_component_client_enhance held by "thread 65534" with waiters, and musl waits forever after such a lock). */
+        memset((void *)at, 0, want);
         if (bytes) memcpy((void *)at, bytes, (size_t)got), free(bytes);
-        if (prot != (PROT_READ | PROT_WRITE)) k_mprotect(at, len - in, (uint64_t)prot);
+        k_mprotect(at, want, (uint64_t)prot);   /* the list too: it may still hold what was here before */
         return (int64_t)at;
     }
     if (fixed) {
@@ -618,7 +633,10 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
     s->owner = owner, s->r = malloc(sizeof *s->r * (size_t)(m->n + 1)), s->copy = calloc((size_t)m->n + 1, sizeof(void *)), s->n = m->n;
     for (int i = 0; i < m->n; i++) {
         s->r[i] = part(&m->r[i], m->r[i].at, m->r[i].len);
-        if ((m->r[i].prot & 3) != 3 || m->r[i].shared) continue;
+        /* Writable memory is private to each; so is read-only memory that is not a program's (a RELRO, a file read in): the one that is in
+         * may put something else at the same address, and only a program's parts can be placed again from the program. */
+        bool ro = (m->r[i].prot & 3) == 1 && !m->r[i].obj && m->r[i].len <= (64ull << 20);
+        if (((m->r[i].prot & 3) != 3 && !ro) || m->r[i].shared) continue;
         copying c = { m->r[i].at, m->r[i].len, NULL };
         if (!k_try(copy_out, &c)) k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
         else s->copy[i] = c.copy;
@@ -635,8 +653,20 @@ void k_forget_saved(k_memory *m, k_saved *s) {
     unlock(&m->l);
     free(s->r), free(s->copy), free(s);
 }
+static bool same_region(const k_region *a, const k_region *b) {
+    return a->at == b->at && a->len == b->len && a->off == b->off && a->obj == b->obj && a->prot == b->prot && a->shared == b->shared &&
+           (a->name == b->name || (a->name && b->name && !strcmp(a->name, b->name)));
+}
 void k_restore_memory(k_memory *m, k_saved *s) {
     lock(&m->l);
+    /* Which parts the one going out had exactly the same (siblings forked from appspawn load the same libraries at the same addresses); the
+     * rest it may have filled with its own: a program's part is placed again (appspawn's children ran into each other's code there, held
+     * as nothing by the host: SIGSEGV code 2 at libsecurity_component_client_enhance's code). */
+    bool *intact = calloc((size_t)s->n + 1, 1);
+    for (int i = 0, j = 0; i < s->n; i++) {
+        while (j < m->n && m->r[j].at + m->r[j].len <= s->r[i].at) j++;
+        intact[i] = j < m->n && same_region(&m->r[j], &s->r[i]);
+    }
     /* What nobody has any more goes. */
     for (int i = 0; i < m->n; i++) { unmap(m, m->r[i].at, m->r[i].at + m->r[i].len, m->out); drop(&m->r[i]); }
     unlist(m, s);
@@ -646,9 +676,12 @@ void k_restore_memory(k_memory *m, k_saved *s) {
         if (s->copy[i]) {
             if (mprotect((void *)r->at, r->len, PROT_READ | PROT_WRITE)) zero(r->at, r->len, PROT_READ | PROT_WRITE);
             k_port_copy_back(s->copy[i], r->at, r->len);
+            if ((r->prot & 3) != 3 && DOWN(r->at + r->len) > UP(r->at)) mprotect((void *)UP(r->at), DOWN(r->at + r->len) - UP(r->at), (int)(r->prot & 3));
+        } else if (!intact[i] && r->obj && !r->shared) {
+            if (!place_program(r->obj, r->at, r->len, r->off, (int)(r->prot & 3), false)) k_say("%s[%d]: cannot place %s again at %#llx", s->owner->comm, s->owner->pid, r->name ? r->name : "a program", (unsigned long long)r->at);
         } else if (!(r->prot & 4) && !r->shared) mprotect((void *)r->at, r->len, (int)(r->prot & 3));
         insert(m, m->n, *r);
     }
     unlock(&m->l);
-    free(s->r), free(s->copy), free(s);
+    free(intact), free(s->r), free(s->copy), free(s);
 }

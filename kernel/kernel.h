@@ -339,6 +339,8 @@ void k_sock_unserve(void *conn);
 void k_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void k_out(int fd, const char *s, size_t n);
 void k_missing(const char *what, uint64_t a, uint64_t b);                /* once each */
+void k_say_where(const char *why);
+void k_describe(uint64_t at, char *out, size_t n);   /* which mapping an address is in, for messages */
 extern int k_verbose; extern const char *k_trace_name;           /* HARBOR_WATCH: the program or thread whose calls to tell */
 
 /* ---- calls ---- */

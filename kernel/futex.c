@@ -1,6 +1,7 @@
 /* Futexes: waiting until somebody says that a number in memory changed. The address is enough to know which: everybody shares one address
  * space. Only memory shared by two programs has two addresses, and is known by what it is a part of. */
 #include "kernel.h"
+#include <stdio.h>
 
 typedef struct waiter { const void *obj; uint64_t at; uint32_t bits; k_thread *t; bool gone; struct waiter *next, **prev; } waiter;
 static struct { k_lock l; waiter *first; } table[1024];
@@ -63,7 +64,12 @@ static int64_t wait_at(uint64_t at, uint32_t val, uint32_t bits, uint64_t deadli
     link_waiter(&w, b);
     unlock(&table[b].l);
     int r = 0;
-    while (!w.gone && !(r = k_sleep(deadline))) { }
+    if (k_verbose && !deadline && strchr(PROC->comm, '.')) {     /* an app waiting long: say where (appspawn ends one that is not ready in 2 s) */
+        uint64_t soon = k_now() + 1200000000ull;
+        while (!w.gone && !(r = k_sleep(soon))) { }
+        if (r == -L_ETIMEDOUT && !w.gone) { char why[80]; snprintf(why, sizeof why, "waits on futex %#llx = %u for 1.2 s", (unsigned long long)at, val); k_say_where(why); r = 0; }
+    }
+    while (!w.gone && !r && !(r = k_sleep(deadline))) { }
     /* It may have been moved to another place meanwhile. */
     for (;;) {
         k.at = w.at, k.obj = w.obj, b = bucket(k);
@@ -101,7 +107,11 @@ static int64_t lock_pi(uint64_t at, uint64_t deadline, bool try, bool private) {
         if ((v & 0x3FFFFFFF) == me) return -35;
         if (!(v & 0x3FFFFFFF)) { if (atomic_compare_exchange_strong(w, &v, me | (v & OWNED))) return 0; continue; }
         if (private && !own_thread(v & 0x3FFFFFFF)) {
-            if (atomic_compare_exchange_strong(w, &v, me | (v & OWNED))) { k_say("%s[%d]: PI lock %#llx of thread %u, not ours, taken over", PROC->comm, PROC->pid, (unsigned long long)at, v & 0x3FFFFFFF); return 0; }
+            if (atomic_compare_exchange_strong(w, &v, me | (v & OWNED))) {
+                char where[300]; uint32_t m[4] = {0}; k_describe(at, where, sizeof where); k_copy(m, (void *)(at - 4), 16);
+                k_say("%s[%d]: PI lock %s of thread %u, not ours, taken over (words %#x %#x %#x %#x)", PROC->comm, PROC->pid, where, v & 0x3FFFFFFF, m[0], m[1], m[2], m[3]);
+                return 0;
+            }
             continue;
         }
         if (try) return -L_EAGAIN;
@@ -172,8 +182,15 @@ int64_t k_futex(uint64_t at, uint64_t op, uint64_t val, uint64_t arg, uint64_t a
         if (how == 0 ? v == y : how == 1 ? v != y : how == 2 ? v < y : how == 3 ? v <= y : how == 4 ? v > y : v >= y) n += wake(key_of(at2, private), (int)arg, ~0u);
         return n;
     }
-    case 6: case 13: return lock_pi(at, deadline, false, private);
-    case 7: return unlock_pi(at, private);
+    case 6: case 13: {
+        uint32_t was = 0; read32(at, &was);
+        int64_t r = lock_pi(at, deadline, false, private);
+        if (k_verbose && strchr(PROC->comm, '.')) { k_say("%s[%d/%d]: LOCK_PI %#llx was %#x -> %lld", PROC->comm, PROC->pid, t->tid, (unsigned long long)at, was, (long long)r); if (r == -35) k_say_where("EDEADLK"); }
+        return r;
+    }
+    case 7:
+        if (k_verbose && strchr(PROC->comm, '.')) { uint32_t was = 0; read32(at, &was); k_say("%s[%d/%d]: UNLOCK_PI %#llx was %#x", PROC->comm, PROC->pid, t->tid, (unsigned long long)at, was); }
+        return unlock_pi(at, private);
     case 8: return lock_pi(at, 0, true, private);
     }
     k_missing("futex", (uint64_t)cmd, 0);
