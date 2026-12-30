@@ -1,0 +1,63 @@
+# Droidmony for iPhone on GitHub Actions (free macOS minutes for a public repo): the same steps as codemagic.yaml.
+# Unsigned IPA with HUAWEI's HarmonyOS 7 inside. The firmware is fetched from HUAWEI's server during the build and never stored in git.
+# Started by hand only (Actions tab -> Droidmony IPA -> Run workflow). The IPA is kept for 1 day as an artifact, since it holds HUAWEI's firmware.
+name: Droidmony IPA
+on:
+  workflow_dispatch:
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Room on the disk and the newest Xcode
+        run: |
+          df -h / | tail -1
+          X=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1); echo "Xcode: $X"
+          sudo xcode-select -s "$X/Contents/Developer"; xcodebuild -version
+          for x in /Applications/Xcode_*.app; do [ "$x" = "$X" ] || sudo rm -rf "$x" & done; wait
+          sudo rm -rf ~/Library/Developer/CoreSimulator /Library/Developer/CoreSimulator/Profiles/Runtimes "${ANDROID_HOME:-/nonexistent}" ~/Library/Android \
+            /usr/local/share/dotnet ~/.dotnet /Users/runner/hostedtoolcache/CodeQL 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          df -h / | tail -1
+      - name: Compile the app (fails fast)
+        run: |
+          set -euo pipefail
+          mkdir -p empty/files && touch empty/index empty/data.bin
+          BUILD="${GITHUB_RUN_NUMBER} (${GITHUB_SHA:0:7})" NUMBER="${GITHUB_RUN_NUMBER}" bash app/build.sh empty out
+          xcrun vtool -show-build out/Harbor.app/Harbor | head -20
+      - name: Python with numpy
+        run: python3 -m venv "$HOME/py" && "$HOME/py/bin/pip" -q install numpy ziglang
+      - name: Fetch HarmonyOS 7 from HUAWEI and take it apart
+        run: |
+          set -euo pipefail
+          df -h "$HOME" | tail -1
+          PYTHON="$HOME/py/bin/python" bash firmware/prepare.sh "$HOME/fw"
+          df -h "$HOME" | tail -1
+      - name: Rewrap every program as signed code
+        run: |
+          set -euo pipefail
+          "$HOME/py/bin/python" convert/pack_hmos.py "$HOME/fw/stock" "$HOME/fw/packs" | tee convert.log
+          rm -rf "$HOME/fw/stock"
+          du -sh "$HOME/fw/packs"; df -h / | tail -1
+      - name: Put the IPA together
+        run: |
+          set -euo pipefail
+          mkdir -p Payload
+          python3 app/bundle.py "$HOME/fw/packs" out/Harbor.app
+          rm -rf "$HOME/fw/packs"
+          mv out/Harbor.app Payload/Droidmony.app
+          du -sh Payload
+          zip -qry -1 Droidmony.ipa Payload
+          rm -rf Payload
+          ls -la Droidmony.ipa
+          shasum -a 256 Droidmony.ipa | tee Droidmony.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Droidmony-ipa
+          path: |
+            Droidmony.ipa
+            Droidmony.ipa.sha256
+            convert.log
+          compression-level: 0
+          retention-days: 1
