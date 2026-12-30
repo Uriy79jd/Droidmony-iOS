@@ -364,7 +364,15 @@ static void host_close(k_file *f) {
     close(f->host);
     free(f->p);
 }
-const k_ops k_host_ops = { .name = "file", .read = host_read, .write = host_write, .seek = host_seek, .stat = host_file_stat, .close = host_close };
+/* fs-verity, as HarmonyOS' code signing asks for it: BMS installs no app (not even SceneBoard, so no user can be made) unless installd may turn
+ * on fs-verity or HUAWEI's code signing for the app's files (FS_IOC_ENABLE_VERITY, FS_IOC_ENABLE_CODE_SIGN, both 'f' with data for the kernel).
+ * The pages are not checked here: the iPhone runs only what is signed into the app anyway. */
+static int64_t host_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
+    uint32_t c = (uint32_t)cmd, type = c >> 8 & 0xFF, nr = c & 0xFF, dir = c >> 30;
+    if (type == 'f' && dir == 1 && (nr == 133 || (nr >= 200 && nr <= 210))) return 0;
+    return -L_ENOTTY;
+}
+const k_ops k_host_ops = { .name = "file", .read = host_read, .write = host_write, .seek = host_seek, .stat = host_file_stat, .close = host_close, .ioctl = host_ioctl };
 
 /* ---- folders ---- */
 typedef struct { char *name; char kind; } k_dirent;
@@ -721,6 +729,7 @@ static int64_t put_statfs(uint64_t to, const char *real) {
 struct l_statx { uint32_t mask, blksize; uint64_t attributes; uint32_t nlink, uid, gid; uint16_t mode, pad; uint64_t ino, size, blocks, attributes_mask; struct { int64_t s; uint32_t ns; int32_t pad; } t[4]; uint32_t rdev[2], dev[2]; uint64_t spare[14]; };
 static void to_statx(const struct l_stat *s, struct l_statx *x) {
     memset(x, 0, sizeof *x);
+    x->attributes_mask = 0x100000;          /* STATX_ATTR_VERITY: files here can have fs-verity (code signing asks before it turns it on) */
     x->mask = 0x7FF, x->blksize = 4096, x->nlink = s->nlink, x->uid = s->uid, x->gid = s->gid, x->mode = (uint16_t)s->mode, x->ino = s->ino, x->size = (uint64_t)s->size, x->blocks = (uint64_t)s->blocks;
     x->t[0].s = s->atime, x->t[0].ns = (uint32_t)s->atime_ns, x->t[1].s = x->t[2].s = s->ctime, x->t[2].ns = (uint32_t)s->ctime_ns, x->t[3].s = s->mtime, x->t[3].ns = (uint32_t)s->mtime_ns;
     x->rdev[0] = (uint32_t)(s->rdev >> 8), x->rdev[1] = (uint32_t)s->rdev & 255, x->dev[0] = (uint32_t)(s->dev >> 8), x->dev[1] = (uint32_t)s->dev & 255;
@@ -760,7 +769,18 @@ static int64_t xattr(uint64_t nr, const uint64_t *a) {
         if ((a[4] & 1) && GETX(h, full, NULL, 0) >= 0) return -L_EEXIST;
         return SETX(h, full, (void *)a[2], a[3]) ? k_errno(errno) : 0;
     }
-    if (how == 1) { ssize_t n = GETX(h, full, a[3] ? (void *)a[2] : NULL, a[3]); return n < 0 ? (errno == ERANGE ? -L_ERANGE : -L_ENODATA) : n; }
+    if (how == 1) {
+        ssize_t n = GETX(h, full, a[3] ? (void *)a[2] : NULL, a[3]);
+        if (n < 0 && errno == ENODATA && !strcmp(name, "security.selinux")) {
+            /* On Linux every file has a label; one made here without its own has that of its kind of place. installd reads it back after
+             * setting it (restorecon), and BMS gave up making the user's app folders on the answer "none" (SET_SELINUX_LABEL_FAILED, errno 61). */
+            static const char lab[] = "u:object_r:data_file:s0";
+            if (!a[3]) return sizeof lab;
+            if (a[3] < sizeof lab) return -L_ERANGE;
+            memcpy((void *)a[2], lab, sizeof lab); return sizeof lab;
+        }
+        return n < 0 ? (errno == ERANGE ? -L_ERANGE : -L_ENODATA) : n;
+    }
     if (how == 3) return DELX(h, full) ? -L_ENODATA : 0;
     char all[4096]; ssize_t n = LISTX(h, all, sizeof all); int64_t at = 0;
     for (char *s = all; n > 0 && s < all + n; s += strlen(s) + 1) {
