@@ -20,7 +20,7 @@ int k_data_file = -1;
 #define NAME 1024
 
 /* ---- the system as delivered ---- */
-typedef struct node { char *path, *link; k_program *prog; k_inside *inside; int64_t size; uint32_t mode; char kind; struct node *next, *child, *sibling; } node;
+typedef struct node { char *path, *link; k_program *prog; k_inside *inside; int64_t size; uint32_t mode; char kind, told; struct node *next, *child, *sibling; } node;
 static node *table[16384];
 static uint32_t hash(const char *s, size_t n) { uint32_t h = 2166136261u; while (n--) h = (h ^ (uint8_t)*s++) * 16777619; return h % LEN(table); }
 static node *find_n(const char *p, size_t n) {
@@ -262,7 +262,22 @@ static bool copy_name(uint64_t at, char out[NAME * 4]) {
 }
 
 extern const k_ops k_dir_ops;
+/* HARBOR_OPENED=FILE: every name of the system as delivered that somebody looked up, once each, appended to FILE. What a boot touched is what
+ * the iPhone's IPA must carry (convert/slim.py); the rest stays out to keep it small. */
+static void told(const k_place *p) {
+    static FILE *to; static int state;
+    if (!state) { const char *f = getenv("HARBOR_OPENED"); state = f && (to = fopen(f, "a")) ? 1 : 2; if (to) setvbuf(to, NULL, _IOLBF, 0); }
+    if (state != 1 || !p->stock || p->stock->told) return;
+    p->stock->told = 1;
+    fprintf(to, "%c %s\n", p->stock->kind, p->stock->path);
+}
+static int64_t at_place_(int64_t dir, uint64_t name, uint64_t flags, bool follow, k_place *p);
 static int64_t at_place(int64_t dir, uint64_t name, uint64_t flags, bool follow, k_place *p) {
+    int64_t r = at_place_(dir, name, flags, follow, p);
+    if (r >= 0) told(p);
+    return r;
+}
+static int64_t at_place_(int64_t dir, uint64_t name, uint64_t flags, bool follow, k_place *p) {
     char n[NAME * 4], from[NAME];
     k_process *me = PROC;
     if (!name) return -L_EFAULT;
