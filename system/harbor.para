@@ -1,0 +1,38 @@
+# Harbor's own settings of the stock system. init reads this folder first, and what stands here is not replaced by later files.
+
+# Every app gets a program of its own from the start, rather than a copy of appspawn: a copy keeps its addresses, and here all share theirs.
+startup.appspawn.cold.boot = true
+startup.appspawn.dfx.root.preload = true
+persist.sys.prefork.enable = false
+
+# appspawn itself then has no use for the script engine that its copies would have found ready.
+persist.appspawn.preload = false
+
+# What this runs on. The stock build was made for Oniro's emulator and says so.
+const.product.name = "iPhone 16"
+const.product.model = iPhone17,3
+const.product.brand = Apple
+const.product.manufacturer = Apple
+const.product.devicetype = phone
+const.build.characteristics = phone
+
+# The corners of the iPhone 16's screen, in points. From the second OpenHarmony's status bar works out how far its ends stay from the edges; the
+# number is chosen so that the time and the icons stand in the middle beside the Dynamic Island (40 points from the edges).
+const.product.device_radius = 55
+const.product.real_device_radius = 81
+
+# Each script engine reserves addresses for its memory by this size (MB); the stock 1536 for some twenty of them is more than an iPhone app's
+# addresses have to spare, and then nothing is left for the web engine.
+persist.ark.heap.poolsize = 768
+
+# The web engine reads the switches in system/files/system/etc/harbor/web-engine only on a device of this kind.
+const.boot.oemmode = rd
+
+# OpenHarmony's own glass (systemMaterial with ImmersiveMaterial): 0 is its finest level, which bends what lies behind it, gives way under the
+# finger and lights up there. The stock build leaves it at the plain one, 2.
+const.immersive_material_level = 0
+const.support_immersive = true
+
+# What programs note down in passing costs time in every one of them, thousands of times a second. Warnings and errors are still written.
+persist.sys.hilog.loggable.global = W
+persist.sys.hilog.kmsg.on = false

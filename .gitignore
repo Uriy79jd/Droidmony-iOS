@@ -1,0 +1,10 @@
+__pycache__/
+/out/
+/empty/
+/Payload/
+*.ipa
+# HUAWEI firmware and anything made from it: never in git
+*.image
+/fw/
+/stock/
+/packs/
