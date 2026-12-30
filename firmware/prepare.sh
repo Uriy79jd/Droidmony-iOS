@@ -16,11 +16,14 @@ rm -rf "$work/stock"; mkdir -p "$work/stock"
 "$work/unimage" "$work/images/system.image" "" "" "$work/stock" /anco_hmos
 rm -f "$work/images/system.image"
 for p in vendor chip_prod sys_prod cust; do
-    "$work/unimage" "$work/images/$p.image" "" "/$p" "$work/stock"
+    skip=; [ $p = sys_prod ] && skip=/sys_prod/variant/region_comm/china/ai_model/llm     # the 4.7 GB language model, as Droidmony leaves it out
+    "$work/unimage" "$work/images/$p.image" "" "/$p" "$work/stock" $skip
     rm -f "$work/images/$p.image"
 done
 "$py" "$here/layout.py" "$work/stock"
 # the screen and the GPU: Droidmony's display composer and allocator, Harbor's OpenGL ES driver (drivers/build.sh)
 PYTHON="$py" bash "$here/../drivers/build.sh" "$work/stock"
+# the security chip as software: HUKS, user authentication and PIN storage from OpenHarmony's sources, libteec (chip/build.sh)
+PYTHON="$py" bash "$here/../chip/build.sh" "$work/stock"
 du -sh "$work/stock"/* 2>/dev/null | sort -h | tail -8
 echo "prepared in $(( $(date +%s) - start )) s"

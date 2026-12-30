@@ -92,3 +92,41 @@ uint32_t k_port_name_server(void) {
     return r;
 }
 #endif
+
+/* The security chip's keys on the Linux test machine: OpenSSL's command line (chip.c). The iPhone uses Security.framework (port_apple.c). */
+static bool run_quiet(const char *cmd) { char c[1600]; snprintf(c, sizeof c, "%s >/dev/null 2>&1", cmd); return system(c) == 0; }
+static size_t slurp_file(const char *p, uint8_t *out, size_t room) { FILE *f = fopen(p, "rb"); if (!f) return 0; size_t n = fread(out, 1, room, f); fclose(f); return n; }
+void k_port_random(void *p, size_t n) {
+    int f = open("/dev/urandom", O_RDONLY | O_CLOEXEC); size_t at = 0;
+    while (f >= 0 && at < n) { ssize_t r = read(f, (char *)p + at, n - at); if (r <= 0) break; at += (size_t)r; }
+    if (f >= 0) close(f);
+}
+bool k_port_chip_key(int kind, k_chip_key *k, uint8_t *spki, size_t *spki_len, uint8_t *priv, size_t *priv_len) {
+    static int n; char c[1600], d[300];
+    snprintf(k->path, sizeof k->path, "/tmp/harbor-chip-%d-%d.pem", (int)getpid(), n++);
+    if (kind == K_CHIP_RSA) snprintf(c, sizeof c, "openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out %s", k->path);
+    else snprintf(c, sizeof c, "openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:%s -pkeyopt ec_param_enc:named_curve -out %s", kind == K_CHIP_P384 ? "P-384" : "P-256", k->path);
+    if (!run_quiet(c)) return false;
+    snprintf(d, sizeof d, "%s.pub", k->path); snprintf(c, sizeof c, "openssl pkey -in %s -pubout -outform DER -out %s", k->path, d);
+    if (!run_quiet(c) || !(*spki_len = slurp_file(d, spki, *spki_len))) return false;
+    unlink(d);
+    snprintf(d, sizeof d, "%s.key", k->path);
+    snprintf(c, sizeof c, kind == K_CHIP_RSA ? "openssl rsa -in %s -traditional -outform DER -out %s" : "openssl ec -in %s -outform DER -out %s", k->path, d);
+    uint8_t b[2400]; size_t bn = run_quiet(c) ? slurp_file(d, b, sizeof b) : 0; unlink(d);
+    if (!bn) return false;
+    if (kind == K_CHIP_RSA) { if (bn > *priv_len) return false; memcpy(priv, b, bn); *priv_len = bn; return true; }
+    /* SEC1: SEQUENCE { INTEGER 1, OCTET STRING number, ... } */
+    for (size_t i = 0; i + 2 < bn; i++) if (b[i] == 2 && b[i + 1] == 1 && b[i + 2] == 1 && b[i + 3] == 4) {
+        size_t l = b[i + 4]; if (l > *priv_len || i + 5 + l > bn) return false;
+        memcpy(priv, b + i + 5, l); *priv_len = l; return true;
+    }
+    return false;
+}
+bool k_port_chip_sign(k_chip_key *k, int kind, const uint8_t *msg, size_t len, uint8_t *sig, size_t *sig_len) {
+    char m[300], s[300], c[1600]; snprintf(m, sizeof m, "%s.msg", k->path); snprintf(s, sizeof s, "%s.sig", k->path);
+    FILE *f = fopen(m, "wb"); if (!f) return false; fwrite(msg, 1, len, f); fclose(f);
+    snprintf(c, sizeof c, "openssl dgst -%s -sign %s -out %s %s", kind == K_CHIP_P384 ? "sha384" : "sha256", k->path, s, m);
+    bool ok = run_quiet(c) && (*sig_len = slurp_file(s, sig, *sig_len)) > 0;
+    unlink(m), unlink(s); return ok;
+}
+void k_port_chip_free(k_chip_key *k) { if (k->path[0]) unlink(k->path); k->path[0] = 0; }

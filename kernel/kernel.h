@@ -302,6 +302,9 @@ int64_t k_binder_open(int which, k_file **out);                          /* bind
 void k_binder_thread_gone(k_thread *t);
 int64_t k_futex(uint64_t at, uint64_t op, uint64_t val, uint64_t arg, uint64_t at2, uint64_t val3);     /* futex.c */
 void k_futex_wake(uint64_t at, int n);
+void k_futex_wake_shared(const void *obj, uint64_t off, int n);
+k_file *k_msh_sound_open(void *sock, int record, int rate, int channels, int fmt, int stride, int period, uint64_t *size);
+void k_msh_sound_gone(void *sock);
 int64_t k_gpu(k_thread *t, uint64_t nr);                                 /* gpu_apple.m */
 void k_gpu_gone(int pid);
 void k_gpu_thread_gone(void);
@@ -373,6 +376,15 @@ void k_port_copy_back(void *copy, uint64_t at, uint64_t len);
 uint32_t k_port_name_server(void);          /* an IPv4 address as it goes over the wire, or 0 */
 bool k_port_move(uint64_t from, uint64_t to, uint64_t len);     /* in one step: who reads there sees the old or the new, never nothing */
 uint64_t k_port_trim(uint64_t len);         /* how much of a large empty reservation to really set aside */
+/* The security chip's keys (chip.c): an RSA-2048, P-256 or P-384 key pair made on the device; its public key as a SubjectPublicKeyInfo, and the private
+ * key as PKCS#1 (RSA) or its bare number (ECC). Signatures are SHA-256 (SHA-384 for P-384) with PKCS#1 v1.5 or as X9.62 DER. */
+enum { K_CHIP_RSA, K_CHIP_P256, K_CHIP_P384 };
+typedef struct { void *h; char path[256]; } k_chip_key;
+bool k_port_chip_key(int kind, k_chip_key *k, uint8_t *spki, size_t *spki_len, uint8_t *priv, size_t *priv_len);
+bool k_port_chip_sign(k_chip_key *k, int kind, const uint8_t *msg, size_t len, uint8_t *sig, size_t *sig_len);
+void k_port_chip_free(k_chip_key *k);
+void k_port_random(void *p, size_t n);
+bool droidmony_chip(const char *root);
 void k_enter(k_thread *t);                  /* enter.S: runs the program from t->r until k_leave */
 void k_leave(k_thread *t) __attribute__((noreturn));
 void k_entry(void);

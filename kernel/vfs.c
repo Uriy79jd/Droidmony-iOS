@@ -93,7 +93,14 @@ static void host_stat(const struct stat *h, const k_attr *a, struct l_stat *s) {
     if (a) { s->mode = a->mode, s->uid = a->uid, s->gid = a->gid, s->rdev = a->rdev; if (S_ISDIR(h->st_mode)) s->mode = (s->mode & 07777) | 040000; }
     s->atime = ATIME(h).tv_sec, s->atime_ns = ATIME(h).tv_nsec, s->mtime = MTIME(h).tv_sec, s->mtime_ns = MTIME(h).tv_nsec, s->ctime = CTIME(h).tv_sec, s->ctime_ns = CTIME(h).tv_nsec;
 }
-static bool host_path(const char *real, char out[NAME * 2]) { return (size_t)snprintf(out, NAME * 2, "%s%s", k_root, real) < NAME * 2; }
+/* /dev is emptied at every start; the security chip's secrets (/dev/msh_tee, chip.c) are kept in ROOT/.chip */
+static bool host_path(const char *real, char out[NAME * 2]) {
+    if (!strncmp(real, "/dev/msh_tee", 12) && (!real[12] || real[12] == '/')) return (size_t)snprintf(out, NAME * 2, "%s/.chip%s", k_root, real + 12) < NAME * 2;
+    /* what the iPhone says about its Wi-Fi, SIM and modem for Droidmony's drivers (harbor_network): ROOT/.msh */
+    if (!strcmp(real, "/dev/msh/wifi") || !strcmp(real, "/dev/msh/sim") || !strcmp(real, "/dev/msh/sim1") || !strcmp(real, "/dev/msh/modem"))
+        return (size_t)snprintf(out, NAME * 2, "%s/.msh/%s", k_root, real + 9) < NAME * 2;
+    return (size_t)snprintf(out, NAME * 2, "%s%s", k_root, real) < NAME * 2;
+}
 /* The firmware's own partitions, read-only and signed into the app. HUAWEI's HarmonyOS has more of them than OpenHarmony's emulator image. */
 static bool fixed_part(const char *real) {
     static const char *const parts[] = { "/system", "/vendor", "/sys_prod", "/chip_prod", "/cust", "/.droidmony" };

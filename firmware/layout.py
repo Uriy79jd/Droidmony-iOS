@@ -17,6 +17,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 UP = os.path.join(HERE, "..", "upstream", "droidmony")
 OVERLAY = os.path.join(UP, "overlay")
+IPHONE_MASKED = ("/system/etc/init/iSulad.cfg",)
 
 
 def put(root, rel, text=None, src=None, mode=0o644):
@@ -63,6 +64,11 @@ def main():
             put(root, p, empty)
         elif p and os.path.exists(os.path.join(root, p.lstrip("/"))):
             os.remove(os.path.join(root, p.lstrip("/")))          # a plugin that the input service would load for hardware we lack
+    # On the iPhone also: the Android container's runtime (iSulad, rgm_engine: cgroups, bind mounts and a shell of its own, signal 11 on the
+    # Linux test machine); Android apps cannot run in one app's process.
+    for p in IPHONE_MASKED:
+        if os.path.exists(os.path.join(root, p.lstrip("/"))):
+            put(root, p, empty)
     for name in os.listdir(os.path.join(OVERLAY, "multimodalinput")):
         put(root, f"system/etc/multimodalinput/{name}", src=os.path.join(OVERLAY, "multimodalinput", name))
     # 3. What a HUAWEI boot loader says on the kernel's command line (Identity.cmdline). The serial number is made by the app on first start

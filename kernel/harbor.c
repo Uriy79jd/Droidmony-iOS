@@ -81,6 +81,7 @@ bool harbor_init(const char *system, const char *root, harbor_output o, void *us
     if (!k_files_init(system, root)) { snprintf(why, room, "The system's files are not complete."); return false; }
     if (!k_port_packs(system)) { snprintf(why, room, "The system's programs could not be opened."); return false; }
     droidmony_identity(system);
+    droidmony_chip(root);
     return k_files_whole(why, room);
 }
 
@@ -325,3 +326,26 @@ void harbor_sampled(char *text, size_t room) {
 void harbor_sample(void) { }
 void harbor_sampled(char *text, size_t room) { *text = 0; }
 #endif
+
+/* The iPhone's battery for HarmonyOS' battery service (proc_fs.c serves the files) */
+void harbor_battery(int percent, bool charging, bool plugged) {
+    static int was = -1; int key = percent * 4 + charging * 2 + plugged;
+    if (key == was || percent < 0 || percent > 100) return;
+    was = key;
+    char b[512], p[16]; const char *st = charging ? "Charging" : plugged ? "Full" : "Discharging";
+    snprintf(p, sizeof p, "%d\n", percent); k_proc_set("/sys/class/power_supply/battery/capacity", p);
+    snprintf(b, sizeof b, "%s\n", st); k_proc_set("/sys/class/power_supply/battery/status", b);
+    k_proc_set("/sys/class/power_supply/ac/online", plugged ? "1\n" : "0\n");
+    k_proc_set("/sys/class/power_supply/battery/current_now", charging ? "500000\n" : "-200000\n");
+    snprintf(b, sizeof b, "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_HEALTH=Good\nPOWER_SUPPLY_PRESENT=1\n"
+             "POWER_SUPPLY_TECHNOLOGY=Li-ion\nPOWER_SUPPLY_CAPACITY=%d\nPOWER_SUPPLY_VOLTAGE_NOW=4000000\nPOWER_SUPPLY_TEMP=300\n", st, percent);
+    k_proc_set("/sys/class/power_supply/battery/uevent", b);
+}
+
+void harbor_network(const char *which, const char *text) {
+    if (strcmp(which, "wifi") && strcmp(which, "sim") && strcmp(which, "sim1") && strcmp(which, "modem")) return;
+    char d[1200], t[1300], f[1300]; snprintf(d, sizeof d, "%s/.msh", k_root); mkdir(d, 0700);
+    snprintf(t, sizeof t, "%s/.%s.new", d, which); snprintf(f, sizeof f, "%s/%s", d, which);
+    FILE *o = fopen(t, "w"); if (!o) return;
+    fputs(text ? text : "", o); fclose(o); rename(t, f);        /* whole or not at all: the drivers read it any time */
+}
