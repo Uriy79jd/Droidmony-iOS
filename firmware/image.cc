@@ -110,7 +110,12 @@ static void unpack(int fd,const char*from,const char*as,const char*out,const cha
 #endif
   free(i.win[0]); free(i.win[1]); strcpy(err,j.err); *bytes=j.bytes; for(int k=0;k<j.nseen;k++)free(j.seen[k].path); free(j.seen); delete jp; }
 
-#ifdef MAIN
+#if defined(IMAGE_LIB)
+// For the phone's installer (install/installer.cc): the same as main() below, with a callback every 8 MB.
+extern "C" const char *image_unpack(const char *image, const char *from, const char *as, const char *out, const char *skip, bool (*tell)(void *, unsigned long long, const char *), void *arg, unsigned long long *bytes) {
+  static thread_local char err[200]; err[0] = 0; int fd = open(image, O_RDONLY); if (fd < 0) { snprintf(err, sizeof err, "cannot open %s", image); return err; }
+  u64 b = 0; unpack(fd, from, as, out, skip, (bool (*)(void *, u64, const char *))tell, arg, err, &b); close(fd); if (bytes) *bytes = b; return err; }
+#elif defined(MAIN)
 int main(int c,char**v){ char skip[2000]={},err[200]={}; int n=0; for(int k=5;k<c;k++)n+=snprintf(skip+n,sizeof skip-n-1,"%s",v[k])+1; int fd=open(v[1],O_RDONLY); u64 b=0; unpack(fd,v[2],v[3],v[4],skip,[](void*,u64,const char*){ return true; },nullptr,err,&b); printf("%llu bytes %s\n",(unsigned long long)b,err); return err[0]!=0; }
 #else
 #include <jni.h>

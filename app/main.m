@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import "start.h"
+#import "install.h"
 #include "../kernel/harbor.h"
 void film_ready(void (*say)(NSString *));           /* film.m */
 void radio_ready(void (*say)(NSString *));          /* radio.m */
@@ -138,8 +139,8 @@ static NSString *gpu_status(NSString *kept) {
     return g;
 }
 static NSString *convert_report(void) {
-    NSString *p = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"system/files/.droidmony/convert-report.txt"];
-    NSString *t = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"(no conversion report in this build)\n";
+    NSString *p = [droidmony_system_folder() stringByAppendingPathComponent:@"files/.droidmony/convert-report.txt"];
+    NSString *t = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"(HarmonyOS is not installed yet: no conversion report)\n";
     return t.length > 20000 ? [[t substringToIndex:20000] stringByAppendingString:@"\n...\n"] : t;
 }
 enum { REPORT_MOST = 1000000 };            /* a report stays under about 1 MB of text */
@@ -149,7 +150,7 @@ static NSString *report(const record *r, bool all) {
     static const char *const states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
     NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
-    NSMutableString *s = [NSMutableString stringWithFormat:@"Droidmony for iPhone report (HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@: %s\n\n%@\n%@\n%@\n", device(), r == now ? @"This run" : @"The run before",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"Droidmony for iPhone report (HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), droidmony_install_state, r == now ? @"This run" : @"The run before",
                           r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress(lines), gpu_status(kept), notes_of(r)];
     [s appendFormat:@"\nPrograms of the firmware that could not be rewrapped for iOS\n%@", convert_report()];
     if (all) { [s appendFormat:@"\nLog\n%@", t]; return capped(s); }
@@ -329,7 +330,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 /* ---- the one view controller ---- */
 @interface Main : UIViewController
 @end
-@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UIButton *gear, *copyButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
+@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing; UIButton *gear, *copyButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
@@ -369,6 +370,12 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     copyButton.accessibilityLabel = @"Copy Report";
     [copyButton addTarget:self action:@selector(copyNow) forControlEvents:UIControlEventTouchUpInside];
     [v addSubview:copyButton];
+    /* Installing HarmonyOS (the first start after the app is installed): what it does and how far it is. */
+    installing = [UILabel new];
+    installing.textColor = [UIColor colorWithWhite:0.92 alpha:1], installing.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
+    installing.textAlignment = NSTextAlignmentCenter, installing.numberOfLines = 0, installing.hidden = YES;
+    installing.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55], installing.layer.cornerRadius = 12, installing.clipsToBounds = YES;
+    [v addSubview:installing];
     UILongPressGestureRecognizer *three = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
     three.numberOfTouchesRequired = 3, three.minimumPressDuration = 0.8;
     [v addGestureRecognizer:three];
@@ -382,6 +389,8 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     gear.frame = CGRectMake(b.size.width - 60, b.size.height - s.bottom - 52, 44, 44);
     [copyButton sizeToFit];
     copyButton.center = CGPointMake(CGRectGetMidX(b), b.size.height - s.bottom - 30);
+    installing.frame = CGRectMake(16, b.size.height - s.bottom - 210, b.size.width - 32, 150);
+    [self.view bringSubviewToFront:installing];
     [self.view bringSubviewToFront:copyButton];
     crash.frame = b;
 }
@@ -448,7 +457,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     harbor_screen((int)screen_w, (int)screen_h, 60);
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         NSFileManager *m = NSFileManager.defaultManager;
-        NSString *root = in_folder(@"root"), *system = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"system"];
+        NSString *root = in_folder(@"root"), *system = droidmony_system_folder();
         if ([NSUserDefaults.standardUserDefaults boolForKey:ERASE]) {
             say(@"harbor: erasing OpenHarmony's data");
             [m removeItemAtPath:root error:nil];
@@ -457,6 +466,29 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
         [m createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
         char why[700] = "";
         say([@"harbor: " stringByAppendingString:device()]);
+        /* HarmonyOS itself comes from HUAWEI on the first start (app/install.mm), then it is there. */
+        if (!droidmony_is_installed()) {
+            say(@"harbor: installing HarmonyOS (download from HUAWEI, unpack, convert, sign)");
+            __block NSString *last_title = nil; __block CFAbsoluteTime shown = 0;
+            NSString *problem = nil;
+            bool ok = droidmony_install(^(NSString *title, double share, NSString *detail) {
+                CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+                bool new_step = ![title isEqualToString:last_title];
+                if (new_step) { last_title = title; say([NSString stringWithFormat:@"harbor: install: %@ %@", title, detail ?: @""]); }
+                else if (t - shown < 0.3) return;
+                shown = t;
+                if ([detail hasPrefix:@"update.bin holds"] || [detail containsString:@"sum good"] || [title hasPrefix:@"Unpacked"] || [title hasPrefix:@"Laid"] || [title hasPrefix:@"Converted"]) say([NSString stringWithFormat:@"harbor: install: %@ %@", title, detail]);
+                NSString *text = [NSString stringWithFormat:@"Installing HarmonyOS 7 (first start only; keep Droidmony open)\n\n%@%@\n%@", title, share >= 0 ? [NSString stringWithFormat:@"  %.0f%%", share * 100] : @"", detail ?: @""];
+                dispatch_async(dispatch_get_main_queue(), ^{ self->installing.hidden = NO; self->installing.text = text; });
+            }, &problem);
+            dispatch_async(dispatch_get_main_queue(), ^{ self->installing.hidden = YES; });
+            if (!ok) { [self cannot:@"install HarmonyOS" why:(problem ?: @"?").UTF8String]; return; }
+            say([@"harbor: install: " stringByAppendingString:droidmony_install_state]);
+        } else droidmony_install_state = @"installed before";
+        NSString *problem = nil;
+        NSString *programs = droidmony_ready_programs(^(NSString *s) { say(s); }, &problem);
+        if (!programs) { [self cannot:@"load HarmonyOS' programs" why:(problem ?: @"?").UTF8String]; return; }
+        setenv("HARBOR_FRAMEWORKS", programs.fileSystemRepresentation, 1);      /* kernel/port_apple.c: the packs, when not beside the data */
         if (!harbor_init(system.fileSystemRepresentation, root.fileSystemRepresentation, output, NULL, why, sizeof why)) { [self cannot:@"start" why:why]; return; }
         film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
         /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */
