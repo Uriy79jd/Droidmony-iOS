@@ -13,7 +13,7 @@ o=${BUILD_DIR:-$(mktemp -d)}; mkdir -p "$o/stub" "$o/inc/EGL" "$o/inc/KHR" "$o/i
 zig="${PYTHON:-python3} -m ziglang"
 T="-target aarch64-linux-musl -mcpu=generic -fPIC -O2 -ffixed-x18 -mno-outline-atomics -fno-stack-protector -fno-sanitize=all -U_FORTIFY_SOURCE"
 X="$T -nostdinc++ -fno-exceptions -fno-rtti -fno-threadsafe-statics -fvisibility=hidden -std=c++20 -Wall -Wno-unused -Wno-missing-field-initializers -Wno-parentheses -Wno-unused-function"
-L="-shared -nostdlib -Wl,-Bsymbolic -Wl,--eh-frame-hdr -Wl,-z,max-page-size=16384 -Wl,--hash-style=both"
+L="-target aarch64-linux-musl -shared -nostdlib -Wl,-Bsymbolic -Wl,--eh-frame-hdr -Wl,-z,max-page-size=16384 -Wl,--hash-style=both"
 
 # The Khronos headers of EGL and OpenGL ES (MIT/Apache-2.0), fetched rather than kept.
 EGLH=https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/main/api; GLH=https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/main/api
