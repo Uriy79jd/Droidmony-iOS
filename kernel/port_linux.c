@@ -17,7 +17,11 @@ k_thread *k_self(void) { return slots.thread; }
 const bool k_port_new_code = true;
 bool k_port_init(void) {
     uint64_t base; __asm__("mrs %0, tpidr_el0" : "=r"(base));
-    if ((uint64_t)&slots != base + 16) { fprintf(stderr, "thread-local memory is laid out differently: %#lx\n", (uint64_t)&slots - base); return false; }
+    if ((uint64_t)&slots != base + 16) {        /* local-exec TLS of the main program; a dlopen()ed Harbor has its TLS elsewhere */
+        snprintf(k_port_problem, sizeof k_port_problem, "Harbor's thread slots must be the first thread-local memory of the main program (tpidr_el0+16), they are at tpidr_el0%+lld: is Harbor loaded as a library?", (long long)((uint64_t)&slots - base));
+        fprintf(stderr, "%s\n", k_port_problem);
+        return false;
+    }
     k_port_signals();
     return true;
 }

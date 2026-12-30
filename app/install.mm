@@ -4,14 +4,44 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <atomic>
+#include <exception>
 #include <mutex>
 #include "install.h"
 #include "../install/installer.h"
 
 NSString *droidmony_install_state = @"not looked at yet";
+
+NSString *droidmony_bundle_path(void) {
+    static NSString *path; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info d;
+        if (dladdr((const void *)droidmony_bundle_path, &d) && d.dli_fname) {
+            NSString *dir = [@(d.dli_fname) stringByDeletingLastPathComponent];
+            if ([NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"Info.plist"]]) path = dir;
+        }
+        if (!path) path = NSBundle.mainBundle.bundlePath;
+    });
+    return path;
+}
+static NSBundle *host_bundle(void) {
+    // LiveContainer keeps its own bundle as +[NSUserDefaults lcMainBundle] (LCBootstrap.m) and makes NSBundle.mainBundle the guest's.
+    if ([NSUserDefaults respondsToSelector:@selector(lcMainBundle)]) {
+        NSBundle *b = ((NSBundle *(*)(id, SEL))objc_msgSend)(NSUserDefaults.class, @selector(lcMainBundle));
+        if ([b isKindOfClass:NSBundle.class]) return b;
+    }
+    return nil;
+}
+NSString *droidmony_host(void) {
+    NSBundle *h = host_bundle();
+    if (!h) return @"on its own";
+    bool process = [NSUserDefaults respondsToSelector:@selector(isLiveProcess)] && ((bool (*)(id, SEL))objc_msgSend)(NSUserDefaults.class, @selector(isLiveProcess));
+    return [NSString stringWithFormat:@"inside LiveContainer %@ (%@)%@", [h objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?", h.bundleIdentifier ?: @"?", process ? @" as a LiveProcess (multitasking)" : @""];
+}
+bool droidmony_host_says(NSString *key) { return [(host_bundle() ?: NSBundle.mainBundle) objectForInfoDictionaryKey:key] != nil; }
 
 static NSString *library(void) { return [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"Droidmony"]; }
 NSString *droidmony_system_folder(void) { return [library() stringByAppendingPathComponent:@"system"]; }
@@ -93,7 +123,7 @@ static NSString *sign_files(NSArray<NSString *> *files, void (^say)(NSString *))
     AddSignature add = (AddSignature)dlsym(sec, "SecCodeSignerAddSignatureWithErrors");
     CFStringRef *k_identity = (CFStringRef *)dlsym(sec, "kSecCodeSignerIdentity"), *k_identifier = (CFStringRef *)dlsym(sec, "kSecCodeSignerIdentifier");
     if (!create || !code_of || !add || !k_identity || !k_identifier) { CFRelease(items); return @"this iOS has no code signer"; }
-    NSDictionary *params = @{ (__bridge id)*k_identity: identity, (__bridge id)*k_identifier: NSBundle.mainBundle.bundleIdentifier ?: @"io.github.uriy79jd.droidmony" };
+    NSDictionary *params = @{ (__bridge id)*k_identity: identity, (__bridge id)*k_identifier: @"io.github.uriy79jd.droidmony" };
     NSFileManager *m = NSFileManager.defaultManager;
     NSString *problem = nil;
     for (NSString *f in files) {
@@ -126,7 +156,7 @@ static NSString *sign_files(NSArray<NSString *> *files, void (^say)(NSString *))
 
 // The packs: in the app's own Frameworks when the app's folder can be written (LiveContainer keeps guests in its Documents, and its
 // "Force Sign" signs every program in the app's folder), else they stay beside the system's data.
-static NSString *frameworks(void) { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks"]; }
+static NSString *frameworks(void) { return [droidmony_bundle_path() stringByAppendingPathComponent:@"Frameworks"]; }
 static NSArray<NSString *> *pack_files(void) {
     NSMutableArray *a = [NSMutableArray new]; NSFileManager *m = NSFileManager.defaultManager;
     for (int i = 0; i < 64; i++) {
@@ -138,7 +168,7 @@ static NSArray<NSString *> *pack_files(void) {
 }
 static NSString *place_packs(void (^say)(NSString *)) {
     NSFileManager *m = NSFileManager.defaultManager;
-    if (access(NSBundle.mainBundle.bundlePath.fileSystemRepresentation, W_OK)) { say(@"the app's folder cannot be written: the programs stay beside the system's files"); return nil; }
+    if (access(droidmony_bundle_path().fileSystemRepresentation, W_OK)) { say(@"the app's folder cannot be written: the programs stay beside the system's files"); return nil; }
     for (int i = 0; i < 64; i++) {
         NSString *from = [droidmony_system_folder() stringByAppendingPathComponent:[NSString stringWithFormat:@"pack%d.dylib", i]];
         if (![m fileExistsAtPath:from]) break;
@@ -181,7 +211,7 @@ bool droidmony_install(void (^progress)(NSString *title, double share, NSString 
     NSFileManager *m = NSFileManager.defaultManager;
     [m createDirectoryAtPath:library() withIntermediateDirectories:YES attributes:nil error:nil];
     [[NSURL fileURLWithPath:library()] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];      // HUAWEI's files are no backup's business
-    NSString *res = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"install"];
+    NSString *res = [droidmony_bundle_path() stringByAppendingPathComponent:@"install"];
     installer::Options o;
     o.work = [library() stringByAppendingPathComponent:@"install"].UTF8String;
     o.system = droidmony_system_folder().UTF8String;
@@ -194,7 +224,14 @@ bool droidmony_install(void (^progress)(NSString *title, double share, NSString 
     fetch::FetchGet get = [&](uint64_t at, uint64_t n, std::string &body, std::string &err) { return range(url, at, n, body, err, tag); };
     std::string w;
     droidmony_install_state = @"installing";
-    bool ok = installer::run(o, get, [&](const installer::Step &s) { progress(@(s.title.c_str()), s.share, @(s.detail.c_str())); }, w);
+    bool ok = false;
+    try {
+        ok = installer::run(o, get, [&](const installer::Step &s) { progress(@(s.title.c_str()), s.share, @(s.detail.c_str())); }, w);
+    } catch (const std::exception &e) {
+        w = std::string("the installer stopped: ") + e.what();
+    } catch (...) {
+        w = "the installer stopped on an unexpected error";
+    }
     if (!ok) { *why = @(w.c_str()); droidmony_install_state = [@"install failed: " stringByAppendingString:*why]; return false; }
     __block NSMutableString *signing = [NSMutableString new];
     void (^say)(NSString *) = ^(NSString *s) { progress(@"Signing HarmonyOS' programs", -1, s); [signing appendFormat:@"%@; ", s]; };

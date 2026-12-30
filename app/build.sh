@@ -13,7 +13,7 @@ done
 wait
 ls "$obj"/*.o | wc -l | grep -q '^ *7$' || { echo "the installer did not compile" >&2; exit 1; }
 xcrun -sdk "$sdk" clang -target "$target" -std=gnu11 -fobjc-arc -fno-strict-aliasing -O2 -g -Wall -Wno-unused-value -Wno-format-truncation \
-    "-DBUILD=\"${BUILD:-local}\"" "$here"/main.m "$here"/start.m "$here"/film.m "$here"/radio.m "$here"/sound.m "$here"/movie.m "$here"/air.m "$here"/../kernel/*.c "$here"/../kernel/*.S "$here"/../kernel/gpu_apple.m "$obj"/*.o \
+    "-DBUILD=\"${BUILD:-local}\"" "$here"/main.m "$here"/early.c "$here"/start.m "$here"/film.m "$here"/radio.m "$here"/sound.m "$here"/movie.m "$here"/air.m "$here"/../kernel/*.c "$here"/../kernel/*.S "$here"/../kernel/gpu_apple.m "$obj"/*.o \
     -framework UIKit -framework QuartzCore -framework Metal -framework CoreGraphics -framework Foundation -framework IOSurface -framework OpenGLES -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework CoreBluetooth -framework CoreText -framework AudioToolbox -framework CoreHaptics -framework VideoToolbox -framework Security -framework Network -framework CoreTelephony -lz -lc++ -Wl,-headerpad,0x4000 -o "$app/Harbor"
 rm -rf "$out/Harbor.dSYM"; [ -d "$app/Harbor.dSYM" ] && mv "$app/Harbor.dSYM" "$out/"
 strip -x "$app/Harbor"

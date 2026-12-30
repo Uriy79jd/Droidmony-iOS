@@ -3,6 +3,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* The app's own folder (Droidmony.app): found from where this program was loaded, so it is right also under LiveContainer, where the
+ * process belongs to LiveContainer; NSBundle.mainBundle is only used when that fails. */
+NSString *droidmony_bundle_path(void);
+NSString *droidmony_host(void);                      /* "on its own" or "inside LiveContainer (...)", for the report */
+/* Whether the app that really runs (LiveContainer itself, under LiveContainer) says in its Info.plist why it uses something: iOS ends a
+ * process that uses the camera, microphone or Bluetooth without saying why in *its own* Info.plist. */
+bool droidmony_host_says(NSString *key);
 NSString *droidmony_system_folder(void);            /* Library/Application Support/Droidmony/system: index, data.bin, files/ */
 bool droidmony_is_installed(void);
 /* Runs on the calling thread (not the main one) for many minutes; progress may come from any thread. share is 0..1 or -1. */

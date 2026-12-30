@@ -95,6 +95,7 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
                      (unsigned long long)si->si_addr, (unsigned long long)X(uc, 30), (unsigned long long)(uint64_t)k_entry, t ? (unsigned long long)t->last_call : 0, t ? t->held : 0, t ? t->tid : 0);
     k_out(3, why, (size_t)n);
     if (write(2, why, (size_t)n)) { }
+    if (harbor_crash_hook) harbor_crash_hook(sig, si, ctx);         /* the app's own record of it (app/early.c), for the next start */
     signal(sig, SIG_DFL);
 }
 

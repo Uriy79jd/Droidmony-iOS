@@ -12,6 +12,8 @@ typedef void (*harbor_output)(void *user, int fd, const char *text, size_t lengt
 
 /* system: the folder made by convert/pack.py. root: a folder of the app, where everything a program writes ends up. */
 bool harbor_init(const char *system, const char *root, harbor_output out, void *user, char *why, size_t room);
+/* Called by Harbor's fault handler when the host itself (not a program of the system) faults, before the run ends: the app writes it down. */
+extern void (*harbor_crash_hook)(int sig, void *info, void *context);
 
 /* Start a program by its OpenHarmony name; argv ends with NULL. Its number, or -1. */
 int harbor_start(const char *path, const char *const *argv, char *why, size_t room);

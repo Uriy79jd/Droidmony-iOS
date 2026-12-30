@@ -2,8 +2,14 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #include "../kernel/harbor.h"
+#import "install.h"
+/* LiveContainer loads the app into its own process, beside its frameworks and tweaks: plain class names (App, Screen, Image...) could be
+ * taken there, and then NSClassFromString and UIKit find the other class. Each class goes by "Droidmony" + its name at run time. */
+#ifndef DROIDMONY_CLASS
+#define DROIDMONY_CLASS(n) __attribute__((objc_runtime_name("Droidmony" #n)))
+#endif
 
-@interface Film : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+DROIDMONY_CLASS(Film) @interface Film : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @end
 static void (*tell)(NSString *);
 static dispatch_queue_t work, pictures;     /* turning on and off; what the camera sees */
@@ -116,7 +122,7 @@ static void turn(int which, int width, int height, int fps) {
 /* Before booting. */
 void film_ready(void (*say)(NSString *)) {
     tell = say;
-    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSCameraUsageDescription"]) { say(@"harbor: no camera: the app does not say what for"); return; }       /* iOS ends an app that films without saying why */
+    if (!droidmony_host_says(@"NSCameraUsageDescription")) { say(@"harbor: no camera: the app does not say what for"); return; }       /* iOS ends an app that films without saying why */
     work = dispatch_queue_create("harbor.camera", DISPATCH_QUEUE_SERIAL), pictures = dispatch_queue_create("harbor.pictures", DISPATCH_QUEUE_SERIAL);
     harbor_cameras(turn);
 }

@@ -22,21 +22,26 @@ enum { EXTERNAL = 0x8D65, EXTERNAL_BOUND = 0x8D67, UNITS = 32 };
 static const struct { const char *name, *stack; } names[] = {
 #define GL(n, s) { #n, s },
 #include "../gpu/names.h"
+/* LiveContainer loads the app into its own process, beside its frameworks and tweaks: plain class names (App, Screen, Image...) could be
+ * taken there, and then NSClassFromString and UIKit find the other class. Each class goes by "Droidmony" + its name at run time. */
+#ifndef DROIDMONY_CLASS
+#define DROIDMONY_CLASS(n) __attribute__((objc_runtime_name("Droidmony" #n)))
+#endif
 #undef GL
 };
 static void *functions[LEN(names)];
 
 /* ---- what programs have made ---- */
-@interface Image : NSObject { @public IOSurfaceRef surface; int w, h, video; bool swapped; k_file *held; } @end
+DROIDMONY_CLASS(Image) @interface Image : NSObject { @public IOSurfaceRef surface; int w, h, video; bool swapped; k_file *held; } @end
 @implementation Image
 - (void)dealloc { if (held) k_put(held); if (surface) CFRelease(surface); }
 @end
 /* What the contexts of one share group know in common. */
-@interface Group : NSObject { @public NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *shaders, *programs; NSMutableDictionary<NSNumber *, Image *> *textures; } @end
+DROIDMONY_CLASS(Group) @interface Group : NSObject { @public NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *shaders, *programs; NSMutableDictionary<NSNumber *, Image *> *textures; } @end
 @implementation Group
 - (instancetype)init { shaders = [NSMutableDictionary new], programs = [NSMutableDictionary new], textures = [NSMutableDictionary new]; return self; }
 @end
-@interface Context : NSObject {
+DROIDMONY_CLASS(Context) @interface Context : NSObject {
 @public
     EAGLContext *gl; Group *group; int owner;
     GLuint plain[UNITS], external[UNITS]; int unit, externals; bool shown[UNITS];      /* shown: the external one is what Apple's library has bound */
@@ -46,7 +51,7 @@ static void *functions[LEN(names)];
 }
 @end
 @implementation Context @end
-@interface Surface : NSObject { @public int w, h, bits, owner; GLuint fbo, color, depth; __weak Context *made; Group *group; } @end
+DROIDMONY_CLASS(Surface) @interface Surface : NSObject { @public int w, h, bits, owner; GLuint fbo, color, depth; __weak Context *made; Group *group; } @end
 @implementation Surface @end
 
 static NSMutableDictionary<NSNumber *, id> *things;         /* contexts, surfaces, images by number */

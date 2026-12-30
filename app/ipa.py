@@ -29,7 +29,9 @@ def main():
     if os.path.exists(out):
         os.remove(out)
     with zipfile.ZipFile(out, "w", allowZip64=False) as z:
-        z.writestr(zipfile.ZipInfo("Payload/"), b"")
+        top_dir = zipfile.ZipInfo("Payload/")
+        top_dir.external_attr = (0o40755 << 16) | 0x10      # a folder anyone may enter (it had mode 0)
+        z.writestr(top_dir, b"")
         for rel, is_dir in first + rest:
             full = os.path.join(app, rel)
             arc = f"{top}/{rel}" if rel else top

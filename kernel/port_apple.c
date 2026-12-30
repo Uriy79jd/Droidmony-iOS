@@ -27,16 +27,33 @@ k_thread *k_self(void) { return (k_thread *)slots()[THREAD]; }
 
 const bool k_port_new_code = TARGET_OS_OSX;       /* a Mac lets a program that is signed without further rules do it */
 bool k_port_init(void) {
-    /* Converted code reads four slots of a thread's keys directly. Make keys until those are ours, and give the others back. */
-    pthread_key_t k, other[2048]; int n = 0, got = 0;
+    /* Converted code reads four slots of a thread's keys directly (pthread keys 507 to 510, in the thread's TSD that tpidrro_el0 points at).
+     * They belong to the process, not to the program: under LiveContainer, where this program is a dylib in LiveContainer's process, they
+     * are the same slots, as long as nobody else in the process took them first. Make keys until those are ours, and give the others back. */
+    pthread_key_t k, other[2048]; int n = 0, got = 0, first = -1, last = -1;
     while (got < 4 && n < 2048 && !pthread_key_create(&k, NULL)) {
+        if (first < 0) first = (int)k;
+        last = (int)k;
         if (k >= X18 && k <= THREAD) got++; else other[n++] = k;
         if (k > THREAD) break;
     }
     while (n) pthread_key_delete(other[--n]);
-    if (got < 4) { k_say("the thread slots are taken"); return false; }
+    if (got < 4) {
+        snprintf(k_port_problem, sizeof k_port_problem, "Thread keys %d to %d are needed; %d of them were free (keys handed out from %d to %d). Something else in this process (LiveContainer, a tweak) holds the others.",
+                 X18, THREAD, got, first, last);
+        k_say("the thread slots are taken: %s", k_port_problem);
+        return false;
+    }
     pthread_setspecific(TLS, (void *)0x5150);
-    if (slots()[TLS] != 0x5150) { k_say("thread slots are somewhere else"); return false; }
+    uint64_t ro; __asm__("mrs %0, tpidrro_el0" : "=r"(ro));
+    if (!(ro & ~7ull) || slots()[TLS] != 0x5150) {
+        uint64_t rw; __asm__("mrs %0, tpidr_el0" : "=r"(rw));
+        snprintf(k_port_problem, sizeof k_port_problem, "This iOS does not keep thread keys where Harbor expects them (tpidrro_el0 %#llx, tpidr_el0 %#llx, key %d %s).",
+                 (unsigned long long)ro, (unsigned long long)rw, TLS, (ro & ~7ull) ? "elsewhere" : "unreadable");
+        pthread_setspecific(TLS, NULL);
+        k_say("thread slots are somewhere else: %s", k_port_problem);
+        return false;
+    }
     pthread_setspecific(TLS, NULL);
     k_port_signals();
     return true;

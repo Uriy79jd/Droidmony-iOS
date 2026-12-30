@@ -7,6 +7,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import "start.h"
 #import "install.h"
+#import "early.h"
+#import <objc/runtime.h>
+#import <objc/objc-exception.h>
 #include "../kernel/harbor.h"
 void film_ready(void (*say)(NSString *));           /* film.m */
 void radio_ready(void (*say)(NSString *));          /* radio.m */
@@ -23,6 +26,11 @@ void movie_ready(void (*say)(NSString *));          /* movie.m */
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+/* LiveContainer loads the app into its own process, beside its frameworks and tweaks: plain class names (App, Screen, Image...) could be
+ * taken there, and then NSClassFromString and UIKit find the other class. Each class goes by "Droidmony" + its name at run time. */
+#ifndef DROIDMONY_CLASS
+#define DROIDMONY_CLASS(n) __attribute__((objc_runtime_name("Droidmony" #n)))
+#endif
 
 #ifndef BUILD
 #define BUILD "local"
@@ -110,8 +118,8 @@ static void note(void) {
 static NSString *device(void) {
     struct utsname u; uname(&u);
     NSNumber *room = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil][NSFileSystemFreeSize];
-    NSString *number = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
-    return [NSString stringWithFormat:@"Droidmony for iPhone build %@ (%s), %s, iOS %@, %.1f GB memory, %.1f GB storage free", number, BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9];
+    NSString *number = [NSDictionary dictionaryWithContentsOfFile:[droidmony_bundle_path() stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleVersion"] ?: @"?";
+    return [NSString stringWithFormat:@"Droidmony for iPhone build %@ (%s), %s, iOS %@, %.1f GB memory, %.1f GB storage free; %@", number, BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9, droidmony_host()];
 }
 /* What the log says about the start: services init started, the last one, milestones (bootevent.*, 19 on a Pura), and services that ended badly. */
 static NSString *boot_progress(NSArray<NSString *> *lines) {
@@ -146,12 +154,15 @@ static NSString *convert_report(void) {
 enum { REPORT_MOST = 1000000 };            /* a report stays under about 1 MB of text */
 static NSString *capped(NSString *s) { return s.length > REPORT_MOST ? [[s substringToIndex:REPORT_MOST - 40] stringByAppendingString:@"\n[report cut at 1 MB]\n"] : s; }
 static NSString *report(const record *r, bool all) {
+    if (!r) r = now;
     NSString *t = text_of(r);
     static const char *const states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
     NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
     NSMutableString *s = [NSMutableString stringWithFormat:@"Droidmony for iPhone report (HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), droidmony_install_state, r == now ? @"This run" : @"The run before",
                           r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress(lines), gpu_status(kept), notes_of(r)];
+    [s appendFormat:@"\nThis run's first steps\n%s", early_stages()];
+    if (*early_before()) [s appendFormat:@"\nHow the run before began and ended\n%s", early_before()];
     [s appendFormat:@"\nPrograms of the firmware that could not be rewrapped for iOS\n%@", convert_report()];
     if (all) { [s appendFormat:@"\nLog\n%@", t]; return capped(s); }
     /* The short one: what stands out, and the end. */
@@ -175,7 +186,7 @@ static NSString *report(const record *r, bool all) {
 
 /* ---- the screen ---- */
 static NSInteger screen_w, screen_h;
-@interface Screen : UIView
+DROIDMONY_CLASS(Screen) @interface Screen : UIView
 @property (nonatomic) uint64_t shown;
 @property (nonatomic) bool alive;           /* something else than black has been there */
 @end
@@ -289,7 +300,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     [c presentViewController:a animated:YES completion:nil];
 }
 
-@interface Settings : UITableViewController
+DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
 @end
 @implementation Settings
 - (void)viewDidLoad {
@@ -328,7 +339,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 @end
 
 /* ---- the one view controller ---- */
-@interface Main : UIViewController
+DROIDMONY_CLASS(Main) @interface Main : UIViewController
 @end
 @implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing; UIButton *gear, *copyButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
@@ -379,7 +390,8 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     UILongPressGestureRecognizer *three = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
     three.numberOfTouchesRequired = 3, three.minimumPressDuration = 0.8;
     [v addGestureRecognizer:three];
-    if (before && before->state == 1) [self showCrash]; else [self start];
+    early_stage("first view made");
+    if ((before && before->state == 1) || early_before_failed()) [self showCrash]; else [self start];
 }
 - (void)viewDidLayoutSubviews {
     CGRect b = self.view.bounds; UIEdgeInsets s = self.view.safeAreaInsets;
@@ -401,7 +413,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 }
 /* While OpenHarmony has the whole screen: shake the phone, or hold three fingers on it. */
 - (BOOL)canBecomeFirstResponder { return YES; }
-- (void)viewDidAppear:(BOOL)a { [super viewDidAppear:a]; [self becomeFirstResponder]; }
+- (void)viewDidAppear:(BOOL)a { [super viewDidAppear:a]; [self becomeFirstResponder]; if (!early_reached("screen shown")) early_stage("screen shown"); }
 - (void)motionEnded:(UIEventSubtype)m withEvent:(UIEvent *)e { if (m == UIEventSubtypeMotionShake) [self settings]; }
 - (void)held:(UIGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateBegan) [self menu]; }
 /* The three-finger menu. */
@@ -417,7 +429,9 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     [self presentViewController:m animated:YES completion:nil];
 }
 - (void)showCrash {
-    [self tell:@"Harbor stopped unexpectedly" text:@"The last run did not end as it should. Copy the report and paste it into the chat, so that it can be fixed."
+    NSString *why = early_before_failed() ? @"The last start of Droidmony ended before its screen came up. Copy the report and paste it into the chat, so that it can be fixed."
+                                          : @"The last run did not end as it should. Copy the report and paste it into the chat, so that it can be fixed.";
+    [self tell:@"Droidmony stopped unexpectedly" text:why
        buttons:@[ [self button:@"Copy report" action:@selector(copyBefore) main:YES], [self button:@"Share full report" action:@selector(shareBefore:) main:NO], [self button:@"Start OpenHarmony" action:@selector(startAgain) main:NO] ]];
 }
 - (void)cannot:(NSString *)what why:(const char *)why {
@@ -441,8 +455,8 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     [NSLayoutConstraint activateConstraints:@[ [s.centerYAnchor constraintEqualToAnchor:g.centerYAnchor], [s.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:24], [s.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-24] ]];
 }
 - (void)copyNow { if (now->state) note(); copy_from(self, report(now, false)); }
-- (void)copyBefore { copy_from(self, report(before, false)); }
-- (void)shareBefore:(UIView *)b { share_from(self, b, report(before, true)); }
+- (void)copyBefore { copy_from(self, report(before ?: now, false)); }
+- (void)shareBefore:(UIView *)b { share_from(self, b, report(before ?: now, true)); }
 - (void)startAgain { [crash removeFromSuperview]; crash = nil; [self start]; }
 
 - (void)start {
@@ -454,6 +468,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     dispatch_resume(sampler);
     timer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(second) userInfo:nil repeats:YES];
     now->state = 1, began = CFAbsoluteTimeGetCurrent();
+    early_stage("starting");
     harbor_screen((int)screen_w, (int)screen_h, 60);
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         NSFileManager *m = NSFileManager.defaultManager;
@@ -542,18 +557,48 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 }
 @end
 
-@interface App : UIResponder <UIApplicationDelegate>
+/* The window lives in a scene. Apps built with the iOS 27 SDK must use scenes or UIKit stops them at launch ("UIScene life cycle is required"),
+ * and under LiveContainer the check is made for LiveContainer's own SDK (27 too) against Droidmony's Info.plist. */
+static UIWindow *the_window;
+static void open_window(UIWindowScene *scene) {
+    if (the_window) return;
+    UIScreen *screen = scene ? scene.screen : UIScreen.mainScreen;
+    CGSize s = screen.nativeBounds.size;
+    if (s.width > 0) screen_w = (NSInteger)s.width, screen_h = (NSInteger)s.height;
+    if (scene) the_window = [[UIWindow alloc] initWithWindowScene:scene];
+    else the_window = [[UIWindow alloc] initWithFrame:screen.bounds];
+    the_window.rootViewController = [Main new];
+    [the_window makeKeyAndVisible];
+    early_stage(scene ? "window made in its scene" : "window made without a scene");
+}
+DROIDMONY_CLASS(Scene) @interface Scene : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+@implementation Scene
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    early_stage("scene connected");
+    if ([scene isKindOfClass:UIWindowScene.class]) open_window((UIWindowScene *)scene), self.window = the_window;
+}
+- (void)sceneDidEnterBackground:(UIScene *)scene { if (now && now->state == 1) now->state = 2; }
+- (void)sceneWillEnterForeground:(UIScene *)scene { if (now && now->state == 2) now->state = 1; }
+@end
+
+DROIDMONY_CLASS(App) @interface App : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
 @implementation App
 - (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o {
+    early_stage("app delegate");
     NSFileManager *m = NSFileManager.defaultManager;
     [m createDirectoryAtPath:folder() withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *this = in_folder(@"log"), *last = in_folder(@"log-before");
     if ([m fileExistsAtPath:this]) { [m removeItemAtPath:last error:nil]; [m moveItemAtPath:this toPath:last error:nil]; }
     before = map(last, false), now = map(this, true);
     if (!now) now = calloc(1, sizeof *now);
+    say([@"harbor: " stringByAppendingString:device()]);
+    if (*early_before()) say([@"harbor: the run before: " stringByAppendingString:@(early_before())]);
     setenv("HARBOR_VERBOSE", "1", 1);
+    harbor_crash_hook = early_on_signal;
     /* The device's serial number for HarmonyOS, made once: "DRMY" and twelve characters, as Droidmony does (Identity.serial). */
     NSString *sn = [NSUserDefaults.standardUserDefaults stringForKey:@"serial"];
     if (!sn) {
@@ -565,10 +610,21 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     CGSize s = UIScreen.mainScreen.nativeBounds.size;
     screen_w = (NSInteger)s.width, screen_h = (NSInteger)s.height;
     a.idleTimerDisabled = YES;
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    self.window.rootViewController = [Main new];
-    [self.window makeKeyAndVisible];
+    /* Should no scene come (a host that does not hand one over), a window of the old kind after a while, so that Copy Report is there. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (the_window) return;
+        UIWindowScene *any = nil;
+        for (UIScene *c in UIApplication.sharedApplication.connectedScenes) if ([c isKindOfClass:UIWindowScene.class]) { any = (UIWindowScene *)c; break; }
+        early_stage(any ? "no scene delegate call after 5 s: window in the scene that is there" : "no scene after 5 s: window without one");
+        open_window(any);
+    });
+    early_stage("app delegate done");
     return YES;
+}
+- (UISceneConfiguration *)application:(UIApplication *)a configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)o {
+    UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:session.role];
+    c.delegateClass = Scene.class;          /* the class itself, not its name */
+    return c;
 }
 - (void)applicationDidEnterBackground:(UIApplication *)a { if (now->state == 1) now->state = 2; }
 - (void)applicationWillEnterForeground:(UIApplication *)a { if (now->state == 2) now->state = 1; }
@@ -576,4 +632,33 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)a { say([NSString stringWithFormat:@"harbor: iOS warns about memory, %zu MB left", os_proc_available_memory() >> 20]); }
 @end
 
-int main(int argc, char **argv) { @autoreleasepool { return UIApplicationMain(argc, argv, nil, @"App"); } }
+/* An exception nobody catches: written down for the next start, then handed on (LiveContainer keeps its own handler; NSSetUncaughtExceptionHandler
+ * is made to do nothing for its guests, objc's own hook is not). */
+static objc_uncaught_exception_handler exception_before;
+static void on_exception(id e) {
+    static id noted;                         /* the same one comes again when main() hands it on */
+    if (noted == e) { if (exception_before) exception_before(e); return; }
+    noted = e;
+    @try {
+        NSException *x = e;
+        NSString *t = [NSString stringWithFormat:@"uncaught exception %@: %@\n%@\n", x.name, x.reason, [[x.callStackSymbols subarrayWithRange:NSMakeRange(0, MIN(x.callStackSymbols.count, (NSUInteger)40))] componentsJoinedByString:@"\n"]];
+        const char *c = t.UTF8String;
+        early_note(c, strlen(c));
+        if (now) add(c, strlen(c)), keep(c, MIN(strlen(c), (size_t)2000));
+    } @catch (id ignored) { (void)ignored; }
+    if (exception_before) exception_before(e);
+}
+
+int main(int argc, char **argv) {
+    early_begin();
+    exception_before = objc_setUncaughtExceptionHandler(on_exception);
+    @autoreleasepool {
+        early_stage("UIApplicationMain");
+        @try {
+            return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class));
+        } @catch (NSException *e) {
+            on_exception(e);
+            @throw;
+        }
+    }
+}

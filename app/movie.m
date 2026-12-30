@@ -1,8 +1,13 @@
 /* Videos for OpenHarmony, made by the iPhone's own H.264 encoder. */
 #import <VideoToolbox/VideoToolbox.h>
 #include "../kernel/harbor.h"
+/* LiveContainer loads the app into its own process, beside its frameworks and tweaks: plain class names (App, Screen, Image...) could be
+ * taken there, and then NSClassFromString and UIKit find the other class. Each class goes by "Droidmony" + its name at run time. */
+#ifndef DROIDMONY_CLASS
+#define DROIDMONY_CLASS(n) __attribute__((objc_runtime_name("Droidmony" #n)))
+#endif
 
-@interface Movie : NSObject {
+DROIDMONY_CLASS(Movie) @interface Movie : NSObject {
     @public VTCompressionSessionRef session; harbor_movie how; harbor_movie_picture *now; bool done; int64_t before; dispatch_queue_t work;
 }
 @end

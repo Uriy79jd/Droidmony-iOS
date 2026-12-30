@@ -5,8 +5,8 @@
 
 typedef struct waiter { const void *obj; uint64_t at; uint32_t bits; k_thread *t; bool gone; struct waiter *next, **prev; } waiter;
 static struct { k_lock l; waiter *first; } table[1024];
-static bool ready;
-__attribute__((constructor)) static void init(void) { for (size_t i = 0; i < LEN(table); i++) { k_lock l = K_LOCK_INIT; table[i].l = l; } ready = true; }
+/* The locks start as zero bytes, which is what K_LOCK_INIT is on both hosts (os_unfair_lock, glibc's mutex): no code has to run when the
+ * program is loaded (under LiveContainer that would run inside dlopen, before main). */
 
 typedef struct { const void *obj; uint64_t at; } key;
 static key key_of(uint64_t at, bool private) {
@@ -198,4 +198,4 @@ int64_t k_futex(uint64_t at, uint64_t op, uint64_t val, uint64_t arg, uint64_t a
 }
 
 /* From a thread of iOS (the sound's): wakes who waits on a number in shared memory, known by what it is a part of (msh sound rings). */
-void k_futex_wake_shared(const void *obj, uint64_t off, int n) { if (ready) wake((key){ obj, off }, n, ~0u); }
+void k_futex_wake_shared(const void *obj, uint64_t off, int n) { wake((key){ obj, off }, n, ~0u); }

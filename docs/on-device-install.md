@@ -104,3 +104,38 @@ So the phone needs about **14 GB free** to install, about 10.5 GB stays. The ins
 ## Builds
 GitHub Actions (`.github/workflows/ipa.yml`, by hand): macOS, newest Xcode; builds drivers and chip libs with zig, compiles the app with the
 converter, zips with `app/ipa.py` (no zip64), publishes `Droidmony.ipa` on release `latest` (replaced each time).
+
+## Starting as a LiveContainer guest (crash at launch of build 6b35585134603811b9e84025, 2026-12-30)
+
+The 2.2 MB IPA (main 9881c36) took LiveContainer down the moment it was opened, before any screen. What LiveContainer does with a guest
+(LiveContainer/LCBootstrap.m `invokeAppMain`, read at 527ea7e): it rewrites the guest's MH_EXECUTE into a dylib at install
+(`LCMachOUtils.m LCPatchExecSlice`), and at launch, inside its own process, points HOME at the guest's container, replaces
+`NSBundle.mainBundle`/`CFBundleGetMainBundle` with the guest's bundle (`overwriteMainNSBundle`), `_NSGetExecutablePath` with the guest's
+program, rebinds `NSSetUncaughtExceptionHandler` to do nothing, `dlopen`s the guest and jumps to its `LC_MAIN` entry. The guest's
+`UIApplicationMain` then runs in LiveContainer's process.
+
+Most likely cause: **no UIScene life cycle**. Apps built with the iOS 27 SDK must adopt scenes or UIKit stops them at launch ("UIScene life
+cycle is required", Apple TN3187 and UIKit docs). Ours was built with Xcode 27.2 and had no `UIApplicationSceneManifest`; LiveContainer
+itself is built with Xcode 27.2 too (`.github/workflows/build.yml`), and LiveContainer only fakes the SDK version when "Spoof SDK Version" is on
+(`Tweaks/Dyld.m`), so the check fires whichever program UIKit asks, against the guest's Info.plist (mainBundle is the guest's). That is a
+crash inside `UIApplicationMain`, before `didFinishLaunching`, so nothing is ever drawn and the old "run before" crash screen (which needed
+`state == 1`, set only after the first view) never showed.
+
+Fixed (and made sure the next start always tells):
+- `Info.plist` has a scene manifest and `main.m` a scene delegate (`DroidmonyScene`, also handed over in
+  `application:configurationForConnectingSceneSession:`); a window without a scene is made after 5 s if none connects.
+- `app/early.c`: from the first line of `main()`, stages ("main entered", "UIApplicationMain", "app delegate", "scene connected", "first view
+  made", "screen shown", "starting") go to `Library/Application Support/early-stage`; SIGSEGV/SIGBUS/SIGILL/SIGTRAP/SIGABRT/SIGFPE/SIGSYS
+  write signal, pc/lr as `Harbor+offset` and frame-pointer frames to `early-crash`; uncaught exceptions (objc's hook, which LiveContainer does
+  not take away) write name, reason and stack. Harbor's own fault handler hands host crashes on to it. The next start shows "Droidmony
+  stopped unexpectedly" with Copy Report when the run before never got its screen up, and every report has "This run's first steps" and
+  "How the run before began and ended".
+- Objective-C classes go by `Droidmony…` names at run time (`objc_runtime_name`): plain names (App, Screen, Image, Device, Context...) can be
+  taken by something else in LiveContainer's process, and then `NSClassFromString`/UIKit find the other class.
+- The app's folder comes from where its program was loaded (`dladdr`), not from `NSBundle.mainBundle`; usage descriptions (camera,
+  Bluetooth) are checked in the real host's Info.plist (`+[NSUserDefaults lcMainBundle]`): as a LiveProcess (LiveContainer's multitasking
+  extension) there is no camera/microphone/Bluetooth description, and iOS ends a process that uses them without one.
+- No code runs at load time (the one constructor, in kernel/futex.c, was not needed: the locks start as zeros).
+- Harbor's thread slots on iOS are pthread keys 507-510 in the thread's TSD (`tpidrro_el0`), which belong to the process, so being a
+  dylib does not move them; only another holder of those keys would. `k_port_init` now says which in the report instead of one vague line,
+  and the app shows it on its "can't start" screen. (The `tpidr_el0+16` layout is the Linux port's, kernel/port_linux.c.)

@@ -3,11 +3,17 @@
 #import <CoreBluetooth/CoreBluetooth.h>
 #include <CommonCrypto/CommonDigest.h>
 #include "../kernel/harbor.h"
+#import "install.h"
+/* LiveContainer loads the app into its own process, beside its frameworks and tweaks: plain class names (App, Screen, Image...) could be
+ * taken there, and then NSClassFromString and UIKit find the other class. Each class goes by "Droidmony" + its name at run time. */
+#ifndef DROIDMONY_CLASS
+#define DROIDMONY_CLASS(n) __attribute__((objc_runtime_name("Droidmony" #n)))
+#endif
 
-@interface Radio : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
+DROIDMONY_CLASS(Radio) @interface Radio : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
 @end
 /* A device that is connected, or about to be. */
-@interface Device : NSObject { @public CBPeripheral *p; int left; bool up; NSMutableArray *offers; NSMutableIndexSet *reads; uint8_t address[6]; } @end
+DROIDMONY_CLASS(Device) @interface Device : NSObject { @public CBPeripheral *p; int left; bool up; NSMutableArray *offers; NSMutableIndexSet *reads; uint8_t address[6]; } @end
 @implementation Device @end
 
 static void (*tell)(NSString *);
@@ -188,7 +194,7 @@ static void notify(const uint8_t a[6], int entry, bool on) {
 /* Before booting. */
 void radio_ready(void (*say)(NSString *)) {
     tell = say;
-    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSBluetoothAlwaysUsageDescription"]) return;      /* iOS ends an app that uses it without saying why */
+    if (!droidmony_host_says(@"NSBluetoothAlwaysUsageDescription")) return;      /* iOS ends an app that uses it without saying why */
     work = dispatch_queue_create("harbor.bluetooth", DISPATCH_QUEUE_SERIAL), me = [Radio new];
     seen = [NSMutableDictionary new], devices = [NSMutableDictionary new], addresses = [NSMutableDictionary new];
     static const harbor_radio radio = { scan, join_, leave, read_, write_, notify };

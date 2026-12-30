@@ -8,6 +8,8 @@
 
 int k_verbose; const char *k_trace_name;
 static harbor_output out; static void *out_user;
+void (*harbor_crash_hook)(int sig, void *info, void *context);
+char k_port_problem[400];
 extern const k_ops k_console_ops;
 k_process *k_process_new(k_process *from);
 int k_start(k_process *p, const char *path, char *const *argv, char *const *envp, int64_t *why);
@@ -75,7 +77,11 @@ bool harbor_init(const char *system, const char *root, harbor_output o, void *us
     struct rlimit l;
     if (!getrlimit(RLIMIT_NOFILE, &l)) { l.rlim_cur = MIN(l.rlim_max, 10240); setrlimit(RLIMIT_NOFILE, &l); }
     mkdir(root, 0700);
-    if (!k_port_init()) { snprintf(why, room, "This device keeps thread data in an unknown way."); return false; }
+    if (!k_port_init()) {
+        snprintf(why, room, "Harbor cannot keep its per-thread data on this phone, so HarmonyOS' programs cannot run here (nothing else is wrong with the app). %s",
+                 *k_port_problem ? k_port_problem : "The thread slots it needs are not free.");
+        return false;
+    }
     k_port_addresses();
     k_rooms_keep();
     if (!k_files_init(system, root)) { snprintf(why, room, "The system's files are not complete."); return false; }

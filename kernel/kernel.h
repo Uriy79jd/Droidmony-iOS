@@ -353,6 +353,7 @@ int64_t k_dispatch(k_thread *t);
 
 /* ---- the port: what differs between Apple systems and Linux ---- */
 bool k_port_init(void);
+extern char k_port_problem[400];             /* why k_port_init said no, in words for the report */
 void k_port_thread_begin(k_thread *t);      /* this host thread is now that one: t->tls and x18 are where its code looks */
 void k_port_keep(k_thread *t);              /* remembers those */
 void k_port_thread_end(void);
