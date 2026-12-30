@@ -82,6 +82,16 @@ static int64_t wait_at(uint64_t at, uint32_t val, uint32_t bits, uint64_t deadli
 
 /* ---- locks that the kernel knows the owner of; the word holds the owner's number ---- */
 #define OWNED 0x80000000u
+/* Is tid one of this process's threads? A private PI lock owned by anyone else was taken in the memory a fork copied (appspawn's children
+ * found a lock of libsecurity_component_client_enhance held, waited for it until appspawn killed them): Linux would answer for an owner that is
+ * gone; here the lock passes on to the thread that asks. */
+static bool own_thread(uint32_t tid) {
+    bool found = false;
+    lock(&k_tasks);
+    for (k_thread *t = PROC->threads; t && !found; t = t->next) found = (uint32_t)t->tid == tid;
+    unlock(&k_tasks);
+    return found;
+}
 static int64_t lock_pi(uint64_t at, uint64_t deadline, bool try, bool private) {
     uint32_t me = (uint32_t)k_self()->tid;
     _Atomic uint32_t *w = (_Atomic uint32_t *)at;
@@ -90,6 +100,10 @@ static int64_t lock_pi(uint64_t at, uint64_t deadline, bool try, bool private) {
         if (atomic_compare_exchange_strong(w, &v, me)) return 0;
         if ((v & 0x3FFFFFFF) == me) return -35;
         if (!(v & 0x3FFFFFFF)) { if (atomic_compare_exchange_strong(w, &v, me | (v & OWNED))) return 0; continue; }
+        if (private && !own_thread(v & 0x3FFFFFFF)) {
+            if (atomic_compare_exchange_strong(w, &v, me | (v & OWNED))) { k_say("%s[%d]: PI lock %#llx of thread %u, not ours, taken over", PROC->comm, PROC->pid, (unsigned long long)at, v & 0x3FFFFFFF); return 0; }
+            continue;
+        }
         if (try) return -L_EAGAIN;
         if (!(v & OWNED) && !atomic_compare_exchange_strong(w, &v, v | OWNED)) continue;
         int64_t r = wait_at(at, v | OWNED, ~0u, deadline, private);

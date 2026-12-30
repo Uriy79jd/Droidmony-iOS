@@ -73,6 +73,24 @@ void k_signal_process(k_process *p, int sig, const int64_t info[4]) {
     else for (k_thread *t = p->threads; t; t = t->next) k_wake_thread(t);
 }
 
+static void describe(k_process *p, uint64_t at, char *out, size_t n);
+/* Where each thread of a process stands as it is killed (HARBOR_VERBOSE): an app appspawn kills for taking too long shows what it waited on. */
+static void say_threads(k_process *p) {
+    char pc[300];
+    for (k_thread *t = p->threads; t; t = t->next) {
+        char lr[300];
+        describe(p, t->r.pc, pc, sizeof pc), describe(p, t->r.x[30], lr, sizeof lr);
+        k_say("    %s[%d/%d %s] in call %llu(%#llx, %#llx, %#llx) at %s, from %s", p->comm, p->pid, t->tid, t->name, (unsigned long long)t->last_call,
+              (unsigned long long)t->x0, (unsigned long long)t->r.x[1], (unsigned long long)t->r.x[2], pc, lr);
+        uint64_t fp = t->r.x[29], rec[2];
+        for (int i = 0; i < 16 && fp && fp % 8 == 0 && k_copy(rec, (void *)fp, 16) && rec[1]; i++) {
+            describe(p, rec[1], pc, sizeof pc);
+            k_say("        called from %s", pc);
+            if (rec[0] <= fp) break;
+            fp = rec[0];
+        }
+    }
+}
 int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value) {
     if (sig < 0 || sig > 64) return -L_EINVAL;
     k_process *me = k_self() ? PROC : NULL;
@@ -89,6 +107,7 @@ int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value) {
         }
         if (pid > 0 ? p->pid != pid : group ? p->pgid != group : (p->pid == 1 || p == me)) continue;
         r = 0;
+        if (sig == 9 && k_verbose && pid > 0 && me && p != me) say_threads(p);
         if (sig) k_signal_process(p, sig, info);
     }
     unlock(&k_tasks);
