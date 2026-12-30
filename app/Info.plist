@@ -2,9 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Harbor</string>
-<key>CFBundleIdentifier</key><string>app.harbor.fresh</string>
-<key>CFBundleName</key><string>Harbor</string>
-<key>CFBundleDisplayName</key><string>Harbor</string>
+<key>CFBundleIdentifier</key><string>io.github.uriy79jd.droidmony</string>
+<key>CFBundleName</key><string>Droidmony</string>
+<key>CFBundleDisplayName</key><string>Droidmony</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>CFBundleVersion</key><string>@NUMBER@</string>
@@ -12,9 +12,9 @@
 <key>DTPlatformName</key><string>iphoneos</string>
 <key>MinimumOSVersion</key><string>16.0</string>
 <key>LSRequiresIPhoneOS</key><true/>
-<key>NSBluetoothAlwaysUsageDescription</key><string>OpenHarmony looks for Bluetooth devices nearby and talks to them.</string>
-<key>NSCameraUsageDescription</key><string>OpenHarmony's camera app shows what the camera sees.</string>
-<key>NSMicrophoneUsageDescription</key><string>Programs of OpenHarmony that record sound hear what the microphone hears.</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>HarmonyOS looks for Bluetooth devices nearby and talks to them.</string>
+<key>NSCameraUsageDescription</key><string>HarmonyOS's camera app shows what the camera sees.</string>
+<key>NSMicrophoneUsageDescription</key><string>Programs of HarmonyOS that record sound hear what the microphone hears.</string>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
 <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
 <key>UILaunchScreen</key><dict/>

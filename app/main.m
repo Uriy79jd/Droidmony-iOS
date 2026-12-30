@@ -1,4 +1,6 @@
-/* The app around the kernel: shows OpenHarmony's screen, passes touches on, and keeps a report that can be copied, also after a crash. */
+/* The app around the kernel: shows HarmonyOS' screen, passes touches on, and keeps a report that can be copied, also after a crash.
+ * Droidmony for iPhone: HUAWEI's HarmonyOS 7 on Harbor's kernel. A "Copy Report" button is on the start screen, stays while the screen is
+ * black, and is the first entry of the three-finger menu. */
 #import <UIKit/UIKit.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
@@ -106,27 +108,67 @@ static void note(void) {
 static NSString *device(void) {
     struct utsname u; uname(&u);
     NSNumber *room = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil][NSFileSystemFreeSize];
-    return [NSString stringWithFormat:@"Harbor %s, %s, iOS %@, %.1f GB memory, %.1f GB storage free", BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9];
+    NSString *number = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+    return [NSString stringWithFormat:@"Droidmony for iPhone build %@ (%s), %s, iOS %@, %.1f GB memory, %.1f GB storage free", number, BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9];
 }
+/* What the log says about the start: services init started, the last one, milestones (bootevent.*, 19 on a Pura), and services that ended badly. */
+static NSString *boot_progress(NSArray<NSString *> *lines) {
+    NSMutableOrderedSet *events = [NSMutableOrderedSet new]; NSMutableArray *crashed = [NSMutableArray new];
+    NSString *last = nil; int started = 0;
+    NSRegularExpression *ev = [NSRegularExpression regularExpressionWithPattern:@"(bootevent\\.[A-Za-z0-9_.]+)" options:0 error:nil];
+    NSRegularExpression *sv = [NSRegularExpression regularExpressionWithPattern:@"[Ss]tart(?:ing)? service ([A-Za-z0-9_.@-]+)|[Ss]ervice ([A-Za-z0-9_.@-]+)\\(pid \\d+\\) start" options:0 error:nil];
+    for (NSString *l in lines) {
+        NSTextCheckingResult *m = [sv firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+        if (m) { NSRange r = [m rangeAtIndex:1].location != NSNotFound ? [m rangeAtIndex:1] : [m rangeAtIndex:2]; if (r.location != NSNotFound) last = [l substringWithRange:r], started++; }
+        if ([l containsString:@"bootevent."] && ([l containsString:@"true"] || [l containsString:@"ready"])) for (NSTextCheckingResult *e in [ev matchesInString:l options:0 range:NSMakeRange(0, l.length)]) [events addObject:[l substringWithRange:e.range]];
+        if ([l containsString:@"exit with signal"] || [l containsString:@" ended by "] || ([l containsString:@" ended, status"] && ![l containsString:@"status 0"]) || [l containsString:@"crash"])
+            [crashed addObject:l.length > 300 ? [l substringToIndex:300] : l];
+    }
+    if (crashed.count > 200) [crashed removeObjectsInRange:NSMakeRange(100, crashed.count - 200)];
+    return [NSString stringWithFormat:@"Boot progress: %d service starts seen, the last: %@; %lu of 19 milestones (bootevent.*): %@\n\nCrashed services (signal, status)\n%@\n",
+            started, last ?: @"none yet", (unsigned long)events.count, [events.array componentsJoinedByString:@", "], crashed.count ? [crashed componentsJoinedByString:@"\n"] : @"none seen"];
+}
+/* The graphics: what the build carries, and what the graphics driver said. */
+static NSString *gpu_status(NSString *kept) {
+    NSMutableString *g = [NSMutableString stringWithString:@"GPU: MoltenVK (Vulkan on Metal) is not part of this build yet; HarmonyOS' Vulkan renderer has no driver, Harbor's GLES-to-Metal driver is there."];
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+    [g appendFormat:@" Metal device: %@%@.\n", d ? d.name : @"none", d && [d supportsFamily:MTLGPUFamilyApple7] ? @" (Apple7 or newer)" : @""];
+    for (NSString *l in [kept componentsSeparatedByString:@"\n"]) if ([l containsString:@"gpu:"] || [l containsString:@"vulkan"] || [l containsString:@"Metal"]) [g appendFormat:@"%@\n", l];
+    return g;
+}
+static NSString *convert_report(void) {
+    NSString *p = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"system/files/.droidmony/convert-report.txt"];
+    NSString *t = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"(no conversion report in this build)\n";
+    return t.length > 20000 ? [[t substringToIndex:20000] stringByAppendingString:@"\n...\n"] : t;
+}
+enum { REPORT_MOST = 1000000 };            /* a report stays under about 1 MB of text */
+static NSString *capped(NSString *s) { return s.length > REPORT_MOST ? [[s substringToIndex:REPORT_MOST - 40] stringByAppendingString:@"\n[report cut at 1 MB]\n"] : s; }
 static NSString *report(const record *r, bool all) {
     NSString *t = text_of(r);
     static const char *const states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
-    NSMutableString *s = [NSMutableString stringWithFormat:@"Harbor report\n%@\n%@: %s\n\n%@\n", device(), r == now ? @"This run" : @"The run before", r->state >= 0 && r->state < 4 ? states[r->state] : "?", notes_of(r)];
-    if (all) { [s appendFormat:@"\nLog\n%@", t]; return s; }
-    /* The short one: what stands out, and the end. */
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
+    NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
+    NSMutableString *s = [NSMutableString stringWithFormat:@"Droidmony for iPhone report (HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@: %s\n\n%@\n%@\n%@\n", device(), r == now ? @"This run" : @"The run before",
+                          r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress(lines), gpu_status(kept), notes_of(r)];
+    [s appendFormat:@"\nPrograms of the firmware that could not be rewrapped for iOS\n%@", convert_report()];
+    if (all) { [s appendFormat:@"\nLog\n%@", t]; return capped(s); }
+    /* The short one: what stands out, and the end. */
     NSMutableArray *out = [NSMutableArray new];
     for (NSString *l in lines)
         if ([l containsString:@" ended, status"] || [l containsString:@" ended by "] || [l containsString:@" kernel: gpu: "] || [l containsString:@"address space"] || [l containsString:@" kernel: no "] || [l containsString:@"]: no place for "] || [l containsString:@" is taken"] || [l containsString:@"kernel: signal"] || [l containsString:@"called from"] || [l containsString:@"harbor:"] || [l containsString:@"not there:"] || [l containsString:@" log F "] || [l containsString:@"exit with signal"])
             [out addObject:l.length > 300 ? [l substringToIndex:300] : l];
     if (out.count > 300) [out removeObjectsInRange:NSMakeRange(100, out.count - 300)];
-    NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding];
     [s appendFormat:@"\nWhat Harbor said\n%@\n", kept];
     [s appendFormat:@"\nWhat stands out\n%@\n", [out componentsJoinedByString:@"\n"]];
     NSArray *end = lines.count > 250 ? [lines subarrayWithRange:NSMakeRange(lines.count - 250, 250)] : lines;
     [s appendString:@"\nThe end of the log\n"];
     for (NSString *l in end) [s appendFormat:@"%@\n", l.length > 300 ? [l substringToIndex:300] : l];
-    return s;
+    /* init's and the runtime's own lines, the last ones (tail) */
+    NSMutableArray *init = [NSMutableArray new];
+    for (NSString *l in lines) if ([l containsString:@"init"] || [l containsString:@"kernel:"] || [l containsString:@"droidmony"]) [init addObject:l.length > 300 ? [l substringToIndex:300] : l];
+    if (init.count > 400) [init removeObjectsInRange:NSMakeRange(0, init.count - 400)];
+    [s appendFormat:@"\nInit and runtime log (tail)\n%@\n", [init componentsJoinedByString:@"\n"]];
+    return capped(s);
 }
 
 /* ---- the screen ---- */
@@ -286,7 +328,7 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 /* ---- the one view controller ---- */
 @interface Main : UIViewController
 @end
-@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UIButton *gear; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
+@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UIButton *gear, *copyButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
@@ -318,6 +360,14 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     gear.accessibilityLabel = @"Harbor settings and report";
     [gear addTarget:self action:@selector(settings) forControlEvents:UIControlEventTouchUpInside];
     [v addSubview:gear];
+    /* Copy Report: on the start screen, and for as long as HarmonyOS has shown nothing; also the first entry of the three-finger menu. */
+    UIButtonConfiguration *cc = UIButtonConfiguration.filledButtonConfiguration;
+    cc.title = @"Copy Report", cc.image = [UIImage systemImageNamed:@"doc.on.clipboard"], cc.imagePadding = 6, cc.buttonSize = UIButtonConfigurationSizeMedium;
+    cc.baseBackgroundColor = [UIColor colorWithWhite:0.2 alpha:0.9], cc.baseForegroundColor = UIColor.whiteColor;
+    copyButton = [UIButton buttonWithConfiguration:cc primaryAction:nil];
+    copyButton.accessibilityLabel = @"Copy Report";
+    [copyButton addTarget:self action:@selector(copyNow) forControlEvents:UIControlEventTouchUpInside];
+    [v addSubview:copyButton];
     UILongPressGestureRecognizer *three = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
     three.numberOfTouchesRequired = 3, three.minimumPressDuration = 0.8;
     [v addGestureRecognizer:three];
@@ -329,6 +379,9 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     screen.bounds = CGRectMake(0, 0, screen_w * scale, screen_h * scale), screen.center = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
     splash.frame = b, log.frame = UIEdgeInsetsInsetRect(b, s);
     gear.frame = CGRectMake(b.size.width - 60, b.size.height - s.bottom - 52, 44, 44);
+    [copyButton sizeToFit];
+    copyButton.center = CGPointMake(CGRectGetMidX(b), b.size.height - s.bottom - 30);
+    [self.view bringSubviewToFront:copyButton];
     crash.frame = b;
 }
 - (void)settings {
@@ -340,7 +393,19 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (void)viewDidAppear:(BOOL)a { [super viewDidAppear:a]; [self becomeFirstResponder]; }
 - (void)motionEnded:(UIEventSubtype)m withEvent:(UIEvent *)e { if (m == UIEventSubtypeMotionShake) [self settings]; }
-- (void)held:(UIGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateBegan) [self settings]; }
+- (void)held:(UIGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateBegan) [self menu]; }
+/* The three-finger menu. */
+- (void)menu {
+    if (self.presentedViewController) return;
+    UIAlertController *m = [UIAlertController alertControllerWithTitle:@"Droidmony" message:device() preferredStyle:UIAlertControllerStyleActionSheet];
+    [m addAction:[UIAlertAction actionWithTitle:@"Copy Report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self copyNow]; }]];
+    [m addAction:[UIAlertAction actionWithTitle:@"Share full report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (now->state) note(); share_from(self, self.view, report(now, true)); }]];
+    if (before) [m addAction:[UIAlertAction actionWithTitle:@"Copy report of the run before" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self copyBefore]; }]];
+    [m addAction:[UIAlertAction actionWithTitle:@"Settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self settings]; }]];
+    [m addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    m.popoverPresentationController.sourceView = self.view;
+    [self presentViewController:m animated:YES completion:nil];
+}
 - (void)showCrash {
     [self tell:@"Harbor stopped unexpectedly" text:@"The last run did not end as it should. Copy the report and paste it into the chat, so that it can be fixed."
        buttons:@[ [self button:@"Copy report" action:@selector(copyBefore) main:YES], [self button:@"Share full report" action:@selector(shareBefore:) main:NO], [self button:@"Start OpenHarmony" action:@selector(startAgain) main:NO] ]];
@@ -361,10 +426,11 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     s.axis = UILayoutConstraintAxisVertical, s.spacing = 16, s.translatesAutoresizingMaskIntoConstraints = NO;
     [crash addSubview:s];
     [self.view addSubview:crash];
+    [self.view bringSubviewToFront:copyButton];
     UILayoutGuide *g = crash.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[ [s.centerYAnchor constraintEqualToAnchor:g.centerYAnchor], [s.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:24], [s.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-24] ]];
 }
-- (void)copyNow { note(); copy_from(self, report(now, false)); }
+- (void)copyNow { if (now->state) note(); copy_from(self, report(now, false)); }
 - (void)copyBefore { copy_from(self, report(before, false)); }
 - (void)shareBefore:(UIView *)b { share_from(self, b, report(before, true)); }
 - (void)startAgain { [crash removeFromSuperview]; crash = nil; [self start]; }
@@ -408,10 +474,12 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     [screen look];
     if (!splash || !splash.over || !screen.alive) return;
     UIView *over = splash; splash = nil;
-    [UIView animateWithDuration:0.5 animations:^{ over.alpha = self->gear.alpha = 0; } completion:^(BOOL done) { [over removeFromSuperview]; self->gear.hidden = YES; }];
+    [UIView animateWithDuration:0.5 animations:^{ over.alpha = self->gear.alpha = self->copyButton.alpha = 0; } completion:^(BOOL done) { [over removeFromSuperview]; self->gear.hidden = YES; self->copyButton.hidden = YES; }];
 }
 - (void)second {
     static int seconds;
+    /* A screen that has stayed black: the button comes back. */
+    if (copyButton.hidden && CFAbsoluteTimeGetCurrent() - last_picture > 75) copyButton.hidden = NO, copyButton.alpha = 1;
     if (now->state && ++seconds % 5 == 0) {
         bool whole = seconds % 10 == 0; int at = busy_at;
         busy_at = (at + 1) % 24;
@@ -442,6 +510,14 @@ static void share_from(UIViewController *c, UIView *at, NSString *text) {
     before = map(last, false), now = map(this, true);
     if (!now) now = calloc(1, sizeof *now);
     setenv("HARBOR_VERBOSE", "1", 1);
+    /* The device's serial number for HarmonyOS, made once: "DRMY" and twelve characters, as Droidmony does (Identity.serial). */
+    NSString *sn = [NSUserDefaults.standardUserDefaults stringForKey:@"serial"];
+    if (!sn) {
+        static const char signs[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; char b[17] = "DRMY";
+        for (int i = 4; i < 16; i++) b[i] = signs[arc4random_uniform(34)];
+        sn = @(b); [NSUserDefaults.standardUserDefaults setObject:sn forKey:@"serial"];
+    }
+    setenv("DROIDMONY_SERIAL", sn.UTF8String, 1), setenv("DROIDMONY_ZONE", NSTimeZone.localTimeZone.name.UTF8String, 1);
     CGSize s = UIScreen.mainScreen.nativeBounds.size;
     screen_w = (NSInteger)s.width, screen_h = (NSInteger)s.height;
     a.idleTimerDisabled = YES;

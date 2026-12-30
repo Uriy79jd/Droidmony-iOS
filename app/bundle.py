@@ -17,5 +17,5 @@ for path in glob.glob(f"{packs}/pack*.dylib"):
     shutil.move(path, f"{folder}/{name}")
     os.chmod(f"{folder}/{name}", 0o755)
     with open(f"{folder}/Info.plist", "wb") as f:
-        plistlib.dump(dict(CFBundleExecutable=name, CFBundleIdentifier=f"app.harbor.fresh.{name}", CFBundleName=name, CFBundlePackageType="FMWK",
+        plistlib.dump(dict(CFBundleExecutable=name, CFBundleIdentifier=f"io.github.uriy79jd.droidmony.{name}", CFBundleName=name, CFBundlePackageType="FMWK",
                            CFBundleVersion="1", CFBundleShortVersionString="1.0", MinimumOSVersion="16.0", CFBundleSupportedPlatforms=["iPhoneOS"]), f)
