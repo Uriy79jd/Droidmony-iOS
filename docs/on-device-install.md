@@ -46,7 +46,7 @@ Findings in LiveContainer's source:
 
 Chosen path (most reliable, automatic): **Droidmony signs its own packs in-process, exactly as LiveContainer does**: read `LCCertificateData`
 and `LCCertificatePassword` from LiveContainer's app-group defaults, `SecPKCS12Import` the identity, sign each `packN.dylib` with the same
-SecCodeSigner calls (copy, sign, rename), then `dlopen`. The packs are written into the app's own bundle, `Droidmony.app/Frameworks/packN.framework/packN`,
+SecCodeSigner calls (copy, sign, rename), then `dlopen`. (Since build 8 the packs stay beside the system's data, `Library/Application Support/Droidmony/system/packN.dylib`, signed there, because LiveContainer replaces the whole app folder on an update; only if they do not load there are they moved into the bundle as below.) Build 7 wrote the packs into the app's own bundle, `Droidmony.app/Frameworks/packN.framework/packN`,
 the place guest frameworks normally load from. Fallbacks, in order, shown by the install screen with the reason:
 
 1. In-process signing fails (no certificate: LiveContainer set up without JIT-less mode, a .p12 SecPKCS12Import cannot read): "Open
@@ -157,3 +157,32 @@ Fixed (and made sure the next start always tells):
 - Harbor's thread slots on iOS are pthread keys 507-510 in the thread's TSD (`tpidrro_el0`), which belong to the process, so being a
   dylib does not move them; only another holder of those keys would. `k_port_init` now says which in the report instead of one vague line,
   and the app shows it on its "can't start" screen. (The `tpidr_el0+16` layout is the Linux port's, kernel/port_linux.c.)
+
+## Build 7 on the iPhone: installed, then no library loaded (16 KiB host pages, fixed in build 8)
+
+Build 7 installed everything (741 s, peak 292 MB, 8217 of 8220 programs in 17 packs, signed in-process), then every shared library failed:
+`no data at 0x10527e000+0x2000: Invalid argument`, `no memory at 0x105346000+0x2000 for 1`, musl "Error loading shared library", init 127.
+
+Cause: HUAWEI's loader also maps parts of a library with **no fixed place at a file offset that is a multiple of 4 KiB only** (the section
+headers near the end of the code, reaching into the data). `kernel/mem.c` place_program() copied the code part into a 16 KiB-aligned place
+the kernel chose, but then mapped the data part from `data.bin` at `place + (code_size - offset)`, an address only 4/8 KiB-aligned. Linux
+(4 KiB pages) accepts that, iOS (16 KiB) answers EINVAL. The converter was never the problem: its packs already put code and data on separate
+16 KiB pages (code_size rounded to 16 KiB, data starting there, `data.bin` entries 16 KiB-aligned), so the packs of build 7 stay valid.
+
+Fix: when the file offset is not a multiple of 16 KiB, the whole mapping is a private copy (anonymous memory, code bytes read from the pack,
+data from `data.bin`, rest zero, then the asked protection). Such a mapping never holds code that runs.
+
+Test without firmware: `test/pages16-test.sh` (libraries linked with `-z max-page-size=4096`, converted by convert/native, loaded by musl's
+loader on Harbor's kernel, then every 4 KiB offset of a converted library mapped anywhere and at fixed places and compared with read()).
+`kernel/host_pages.c` makes the Linux host act like the iPhone with `HARBOR_HOST_PAGE=16384`: every kernel mmap/mprotect/munmap/mremap
+with a place or file offset that is not a whole 16 KiB page is refused (EINVAL, logged as `host pages: ... refused`, `HARBOR_HOST_PAGE_ABORT=1`
+aborts), lengths are taken up to whole pages. The kernel of build 7 fails it with the phone's messages (11 "no data at", 6 "no memory at");
+build 8's passes with 16 KiB and 4 KiB pages. Use `HARBOR_HOST_PAGE=16384` for every Linux boot test from now on.
+
+Updating over build 7: LiveContainer's "replace" deletes the old app folder, and with it build 7's packs. Build 8 sees `.installed` without
+packs, deletes the system folder and the install's work folder, and installs again from the start (download ~6.7 GB, ~12 min); the programs
+cannot be rebuilt from what is left, because the install deletes each program once it is packed.
+
+Still left plain (not runnable, three of 8220): `assembled_advanced_ets_abc.an` and `etsstdlib_bootabc.an` ("data below code": ARK
+ahead-of-time files whose writable part starts inside the last 4 KiB of code) and `libqoe_wifi.so` ("IndexError: out of range"). Not looked
+at further: none of them is needed to boot.

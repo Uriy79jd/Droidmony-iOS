@@ -544,6 +544,8 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
         say([@"harbor: " stringByAppendingString:device()]);
         /* HarmonyOS itself comes from HUAWEI on the first start (app/install.mm), then it is there. */
         if (!droidmony_is_installed()) {
+            NSString *again = droidmony_install_note();
+            if (again) say(again);
             say(@"harbor: installing HarmonyOS (download from HUAWEI, unpack, convert, sign)");
             early_stage("installing");
             /* Keep going while the screen is on, and a little after the phone goes to the home screen or is locked; if iOS still ends
@@ -554,7 +556,9 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
             void (^begin_task)(void) = ^{
                 if (!installing_now || task != UIBackgroundTaskInvalid) return;
                 task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Installing HarmonyOS" expirationHandler:^{ say(@"harbor: install: iOS ends the time in the background now; it goes on at the next start"); end_task(); }];
-                say([NSString stringWithFormat:@"harbor: install: in the background, iOS gives about %.0f s more", UIApplication.sharedApplication.backgroundTimeRemaining]);
+                /* Read while still in front, iOS answers DBL_MAX ("1.79e308 s"): no limit as long as the app is shown. */
+                NSTimeInterval left = UIApplication.sharedApplication.backgroundTimeRemaining;
+                say(left > 1e6 ? @"harbor: install: time in the background: unlimited (foreground)" : [NSString stringWithFormat:@"harbor: install: in the background, iOS gives about %.0f s more", left]);
             };
             dispatch_sync(dispatch_get_main_queue(), ^{ UIApplication.sharedApplication.idleTimerDisabled = YES; });
             went = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { begin_task(); }];

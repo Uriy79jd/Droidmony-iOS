@@ -23,6 +23,18 @@
 #ifdef __APPLE__
 #include <os/lock.h>
 #endif
+#if defined(__linux__) && !defined(K_HOST_RAW)
+/* On the Linux test machine the kernel's calls for memory go through host_pages.c, which can act like the iPhone's 16 KiB pages. */
+#include <sys/mman.h>
+void *k_host_mmap(void *at, size_t len, int prot, int flags, int fd, off_t off);
+int k_host_mprotect(void *at, size_t len, int prot);
+int k_host_munmap(void *at, size_t len);
+void *k_host_mremap(void *at, size_t old, size_t len, int flags, void *to);
+#define mmap k_host_mmap
+#define mprotect k_host_mprotect
+#define munmap k_host_munmap
+#define mremap k_host_mremap
+#endif
 
 #define PAGE 16384ull
 #define UP(x) (((uint64_t)(x) + PAGE - 1) & ~(PAGE - 1))

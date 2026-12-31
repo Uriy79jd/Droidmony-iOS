@@ -56,7 +56,22 @@ bool droidmony_host_says(NSString *key) { return [(host_bundle() ?: NSBundle.mai
 
 static NSString *library(void) { return [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"Droidmony"]; }
 NSString *droidmony_system_folder(void) { return [library() stringByAppendingPathComponent:@"system"]; }
-bool droidmony_is_installed(void) { return [NSFileManager.defaultManager fileExistsAtPath:[droidmony_system_folder() stringByAppendingPathComponent:@".installed"]]; }
+static NSArray<NSString *> *pack_files(void);
+static NSString *note;
+NSString *droidmony_install_note(void) { NSString *n = note; note = nil; return n; }
+/* Installed means the mark and the packs. Build 7 put the packs into the app's own Frameworks, and LiveContainer replaces the whole app
+ * folder when an update is installed over it: the system's data (10 GB) stayed, its programs were gone, and the programs cannot be made
+ * again without HUAWEI's files (the install deletes each program as soon as it is packed). Then all of it is installed again, from a clean
+ * start so that the storage is there for it. Since build 8 the packs stay beside the system's data, which an update leaves alone. */
+bool droidmony_is_installed(void) {
+    NSFileManager *m = NSFileManager.defaultManager;
+    if (![m fileExistsAtPath:[droidmony_system_folder() stringByAppendingPathComponent:@".installed"]]) return false;
+    if (pack_files().count) return true;
+    note = @"harbor: HarmonyOS was installed, but its programs were inside the previous copy of the app, which the update replaced (build 7 kept them there): installing again from the start (download about 6.7 GB); from now on they are kept where updates leave them";
+    [m removeItemAtPath:droidmony_system_folder() error:nil];
+    [m removeItemAtPath:[[droidmony_system_folder() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"install"] error:nil];
+    return false;
+}
 
 // ---- the network: byte ranges of HUAWEI's package, several at once, each retried for up to five minutes ----
 // Build 6 ran out of memory here: every 2 MB part stayed in memory (5.4 GB after 160 s, then iOS ended the app). The requests run on the
@@ -190,8 +205,9 @@ static NSString *sign_files(NSArray<NSString *> *files, void (^say)(NSString *))
     return problem;
 }
 
-// The packs: in the app's own Frameworks when the app's folder can be written (LiveContainer keeps guests in its Documents, and its
-// "Force Sign" signs every program in the app's folder), else they stay beside the system's data.
+// The packs stay beside the system's data, signed there in-process, so that an update of the app (LiveContainer replaces its folder) leaves
+// them. Only when they do not load there even signed are they moved into the app's own Frameworks (LiveContainer's "Force Sign" signs
+// every program in the app's folder); an update then takes them away, and the next start installs again.
 static NSString *frameworks(void) { return [droidmony_bundle_path() stringByAppendingPathComponent:@"Frameworks"]; }
 static NSArray<NSString *> *pack_files(void) {
     NSMutableArray *a = [NSMutableArray new]; NSFileManager *m = NSFileManager.defaultManager;
@@ -237,8 +253,16 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
             droidmony_set_install_state([NSString stringWithFormat:@"installed; signing failed: %@ (first dlopen: %@)", problem, first]);
             return nil;
         }
-        if (!dlopen(p.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) { *why = [NSString stringWithFormat:@"Signed, but %@ still does not load: %s. Try \"Force Sign\" in LiveContainer.", p.lastPathComponent, dlerror() ?: "?"]; return nil; }
-        break;
+        if (dlopen(p.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) break;
+        NSString *still = @(dlerror() ?: "?");
+        if ([p hasPrefix:droidmony_system_folder()]) {           /* beside the data it does not load: into the app's folder, as build 7 did */
+            say([NSString stringWithFormat:@"harbor: %@ signed beside the data still does not load (%@): moving the programs into the app", p.lastPathComponent, still]);
+            NSString *moved = place_packs(say);
+            NSArray *now = pack_files();
+            if (!moved && now.count && ![now[0] hasPrefix:droidmony_system_folder()] && !sign_files(now, say) && dlopen([now[0] fileSystemRepresentation], RTLD_NOW | RTLD_LOCAL)) { dir = frameworks(); break; }
+            if (moved) still = moved;
+        }
+        *why = [NSString stringWithFormat:@"Signed, but %@ still does not load: %@. Try \"Force Sign\" in LiveContainer.", p.lastPathComponent, still]; return nil;
     }
     return dir;
 }
@@ -290,8 +314,7 @@ bool droidmony_install(void (^progress)(NSString *title, double share, NSString 
     if (!ok) { *why = @(w.c_str()); droidmony_set_install_state([NSString stringWithFormat:@"install failed after %.0f s: %@ (memory at most %llu MB; it goes on where it stopped at the next start)", CFAbsoluteTimeGetCurrent() - began, *why, peak >> 20]); return false; }
     __block NSMutableString *signing = [NSMutableString new];
     void (^say)(NSString *) = ^(NSString *s) { progress(@"Signing HarmonyOS' programs", -1, s); [signing appendFormat:@"%@; ", s]; };
-    NSString *problem = place_packs(say);
-    if (problem) { *why = problem; droidmony_set_install_state([@"install failed: " stringByAppendingString:problem]); return false; }
+    NSString *problem = nil;
     if (!debugged()) {
         problem = sign_files(pack_files(), say);
         if (problem) say([NSString stringWithFormat:@"not signed now (%@); trying again at the start", problem]);

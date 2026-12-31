@@ -223,6 +223,19 @@ static bool place_program(const k_program *p, uint64_t at, uint64_t len, uint64_
      * would reach into the next mapping, zero it and take its rights away (seen as a heap whose first 12 KiB the host held read-only). */
     const uint64_t stop = at + UP(len);
 #define FIT(n) MIN(UP(n), stop - at)
+    if (off % PAGE) {
+        /* A file offset that is only good for 4 KiB pages, at a place that is good for 16 KiB ones (HUAWEI's loader maps a library's section
+         * headers like this, with no fixed place: off & -4096 near the end of its code, reaching into its data). No page of the pack or of
+         * data.bin can stand here on a host with 16 KiB pages: placed piece by piece, the data came to lie at a place only 4 KiB-aligned and
+         * the host refused it ("no data at 0x...e000+0x2000: Invalid argument" for every library on the iPhone, never on Linux's 4 KiB
+         * pages). So all of it is a copy, in memory of its own; it is never code that runs (that is always mapped at an offset of 16 KiB). */
+        if (at % PAGE || !zero(at, stop - at, PROT_READ | PROT_WRITE)) return false;
+        uint64_t to = at;
+        if (off < code) k_port_read_code(p->pack, p->code_at + off, (void *)to, code - off), to += code - off, off = code;
+        if (off < data && !read_at(k_data_file, to, data - off, p->data_at + off - p->code_size)) return false;
+        if (prot != (PROT_READ | PROT_WRITE)) mprotect((void *)at, stop - at, prot & (PROT_READ | PROT_WRITE));
+        return true;
+    }
     if (off < code) {
         if (off % PAGE || (prot & PROT_WRITE)) {
             if (!zero(at, FIT(code - off), PROT_READ | PROT_WRITE)) return false;

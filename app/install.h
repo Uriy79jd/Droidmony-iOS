@@ -12,6 +12,7 @@ NSString *droidmony_host(void);                      /* "on its own" or "inside 
 bool droidmony_host_says(NSString *key);
 NSString *droidmony_system_folder(void);            /* Library/Application Support/Droidmony/system: index, data.bin, files/ */
 bool droidmony_is_installed(void);
+NSString *droidmony_install_note(void);              /* why droidmony_is_installed() decided to install again, once, or nil */
 /* Runs on the calling thread (not the main one) for many minutes; progress may come from any thread. share is 0..1 or -1.
  * A progress call with the title "log" is a line for the log only (memory per stage). */
 bool droidmony_install(void (^progress)(NSString *title, double share, NSString *detail), NSString **why);
