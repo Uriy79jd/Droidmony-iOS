@@ -280,6 +280,7 @@ static uint8_t whose[512];
 __attribute__((weak)) int64_t k_gpu(k_thread *t, uint64_t nr) { return -L_ENOSYS; }
 __attribute__((weak)) void k_gpu_gone(int pid) { }
 __attribute__((weak)) void k_gpu_thread_gone(void) { }
+__attribute__((weak)) void k_gpu_stuck_say(void) { }
 
 static int64_t call(k_thread *t, uint64_t nr) {
     if (nr >= 0x10000) return k_gpu(t, nr);

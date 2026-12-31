@@ -116,6 +116,36 @@ void k_say_where(const char *why) {
         shown++;
     }
 }
+/* Linux tests (test/run.c HARBOR_THREADS=name,name): where each thread of the processes so named stands now. Written down with the locks held,
+ * said after (saying wakes readers of the log, which may want the same locks). */
+#ifdef __linux__
+#include <stdio.h>
+void harbor_say_threads(const char *names) {
+    static char out[1 << 18]; size_t at = 0;
+    lock(&k_tasks);
+    for (k_process *p = k_processes; p && at < sizeof out - 2000; p = p->next) {
+        if (p->zombie || !p->threads) continue;
+        char want[300]; snprintf(want, sizeof want, ",%s,", names); char me[24]; snprintf(me, sizeof me, ",%.16s,", p->comm);
+        if (!strstr(want, me)) continue;
+        at += (size_t)snprintf(out + at, sizeof out - at, "threads of %s[%d]:\n", p->comm, p->pid);
+        for (k_thread *t = p->threads; t && at < sizeof out - 2000; t = t->next) {
+            char pc[300], lr[300];
+            describe(p, t->r.pc, pc, sizeof pc), describe(p, t->r.x[30], lr, sizeof lr);
+            at += (size_t)snprintf(out + at, sizeof out - at, "    %s[%d/%d %s] in call %llu(%#llx, %#llx, %#llx)%s at %s, from %s\n", p->comm, p->pid, t->tid, t->name, (unsigned long long)t->last_call,
+                                   (unsigned long long)t->x0, (unsigned long long)t->r.x[1], (unsigned long long)t->r.x[2], t->asleep ? " asleep" : "", pc, lr);
+            uint64_t fp = t->r.x[29], rec[2];
+            for (int i = 0; i < 12 && fp && fp % 8 == 0 && k_copy(rec, (void *)fp, 16) && rec[1]; i++) {
+                describe(p, rec[1], pc, sizeof pc);
+                at += (size_t)snprintf(out + at, sizeof out - at, "        called from %s\n", pc);
+                if (rec[0] <= fp) break;
+                fp = rec[0];
+            }
+        }
+    }
+    unlock(&k_tasks);
+    fwrite(out, 1, at, stdout); fflush(stdout);
+}
+#endif
 int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value) {
     if (sig < 0 || sig > 64) return -L_EINVAL;
     k_process *me = k_self() ? PROC : NULL;

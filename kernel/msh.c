@@ -142,7 +142,9 @@ static void mix(uint32_t *out, int ow, int oh, size_t ostride, const dlayer *d, 
         }
     }
 }
+static _Atomic uint64_t frames_shown;
 static void show(conn *c, const dmsg *m) {
+    atomic_fetch_add(&frames_shown, 1);
     const dlayer *one = m->n == 1 && !(m->l[0].flags & 1) ? &m->l[0] : NULL;
     lock(&l);
     buffer b1 = { 0 }; buffer *found = one ? buf_find(one->ino) : NULL;
@@ -190,6 +192,12 @@ static void tick(void *arg) {
     for (int i = 0; i < n; i++) for (conn *c = conns; c; c = c->next) if (c->sock == socks[i]) { conn_put(c); break; }
     unlock(&l);
     /* references of connections that ended meanwhile are not given back: a few bytes */
+    static uint64_t stuck_said; void k_gpu_stuck_say(void);
+    if (now - stuck_said > 10000000000ull) { stuck_said = now; k_gpu_stuck_say(); }
+#ifdef __linux__
+    static uint64_t said;                   /* Linux tests: how the screen goes, every 10 s */
+    if (now - said > 10000000000ull) { said = now; void k_gpu_drawn(char *, size_t); char d[600]; k_gpu_drawn(d, sizeof d); int maps = 0; FILE *mf = fopen("/proc/self/maps", "r"); if (mf) { int ch; while ((ch = getc(mf)) != EOF) maps += ch == 10; fclose(mf); } k_say("screen: %llu frames shown; host mappings %d; pictures drawn into windows:%s", (unsigned long long)frames_shown, maps, d); }
+#endif
     bool booting = now - first_display < 60000000000ull;
     k_timer_set(&beat, now + 1000000000ull / (uint64_t)(booting ? 30 : MAX(shz, 1)));
 }

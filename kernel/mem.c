@@ -732,7 +732,8 @@ static bool same_region(const k_region *a, const k_region *b) {
     return a->at == b->at && a->len == b->len && a->off == b->off && a->obj == b->obj && a->prot == b->prot && a->shared == b->shared &&
            (a->name == b->name || (a->name && b->name && !strcmp(a->name, b->name)));
 }
-void k_restore_memory(k_memory *m, k_saved *s) {
+int k_restore_memory(k_memory *m, k_saved *s) {
+    int lost = 0;
     lock(&m->l);
     /* Which parts the one going out had exactly the same (siblings forked from appspawn load the same libraries at the same addresses); the
      * rest it may have filled with its own: a program's part is placed again (appspawn's children ran into each other's code there, held
@@ -755,10 +756,20 @@ void k_restore_memory(k_memory *m, k_saved *s) {
             if ((r->prot & 3) != 3 && DOWN(r->at + r->len) > UP(r->at)) mprotect((void *)UP(r->at), DOWN(r->at + r->len) - UP(r->at), (int)(r->prot & 3));
         } else if (!intact[i] && r->obj && !r->shared && r->off < ((const k_program *)r->obj)->code_size) {    /* code, and what is read-only beside it */
             const k_program *g = r->obj;
-            if (r->off < g->code_size && !place_program(g, r->at, MIN(r->len, g->code_size - r->off), r->off, (int)(r->prot & 3), false)) k_say("%s[%d]: cannot place %s again at %#llx", s->owner->comm, s->owner->pid, r->name ? r->name : "a program", (unsigned long long)r->at);
+#ifdef __linux__
+            static int fails = -1; if (fails < 0) fails = getenv("HARBOR_TEST_PLACE_FAILS") != NULL;   /* test/codeplace-test.sh: as if iOS refused it */
+#else
+            const int fails = 0;
+#endif
+            if (r->off < g->code_size && (fails || !place_program(g, r->at, MIN(r->len, g->code_size - r->off), r->off, (int)(r->prot & 3), false))) {
+                k_say("%s[%d]: cannot place %s again at %#llx", s->owner->comm, s->owner->pid, r->name ? r->name : "a program", (unsigned long long)r->at);
+                /* Nothing of it may run: the process is ended before it goes on (share.c), and the place is not listed as code. */
+                if (!k_port_old_placing()) { if (!lost++) k_code_lost(s->owner, r->name, r->at); r->prot &= ~4u; }
+            }
         } else if (!(r->prot & 4) && !r->shared) mprotect((void *)r->at, r->len, (int)(r->prot & 3));
         insert(m, m->n, *r);
     }
     unlock(&m->l);
     free(intact), free(s->r), free(s->copy), free(s);
+    return lost;
 }

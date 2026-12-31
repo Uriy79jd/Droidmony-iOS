@@ -224,7 +224,8 @@ k_file *k_shm_new(const char *name, uint64_t size);
 int64_t k_shm_resize(k_file *f, uint64_t size);
 void *k_shm_memory(k_file *f);                               /* our own view of it */
 k_saved *k_save_memory(k_memory *m, k_process *owner);
-void k_restore_memory(k_memory *m, k_saved *saved);
+int k_restore_memory(k_memory *m, k_saved *saved);            /* how many parts of code could not be placed again (the process must not go on) */
+void k_code_lost(k_process *p, const char *name, uint64_t at);     /* harbor.c: said, and listed for the report */
 void k_forget_saved(k_memory *m, k_saved *saved);
 void k_share(k_process *p, k_process *c, k_saved *saved);    /* share.c: fork */
 void k_share_leave(k_process *p);
@@ -407,6 +408,7 @@ void k_port_addresses(void);
 const char *k_port_describe(uint64_t at);
 void k_check_memory(k_memory *m);              /* says where the host allows less than the list of m says: a crash report */  /* the host's view of an address, for crash reports */                /* says which great parts are free */
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len);
+bool k_port_old_placing(void);              /* Linux, HARBOR_OLD_CODE_PLACING=1: code placed again as build 15 did (to show its end) */
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len);
 int64_t k_port_shm_new(uint64_t size);      /* a handle */
 int64_t k_port_shm_picture(int width, int height, int stride, uint64_t size, void **surface);      /* size: at least stride * height */

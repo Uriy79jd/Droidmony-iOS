@@ -32,7 +32,7 @@ static const struct { const char *name, *stack; } names[] = {
 static void *functions[LEN(names)];
 
 /* ---- what programs have made ---- */
-DROIDMONY_CLASS(Image) @interface Image : NSObject { @public IOSurfaceRef surface; int w, h, video; bool swapped; k_file *held; } @end
+DROIDMONY_CLASS(Image) @interface Image : NSObject { @public IOSurfaceRef surface; int w, h, video, stride; bool swapped; k_file *held; } @end
 @implementation Image
 - (void)dealloc { if (held) k_put(held); if (surface) CFRelease(surface); }
 @end
@@ -54,6 +54,7 @@ DROIDMONY_CLASS(Context) @interface Context : NSObject {
 DROIDMONY_CLASS(Surface) @interface Surface : NSObject { @public int w, h, bits, owner; GLuint fbo, color, depth; __weak Context *made; Group *group; } @end
 @implementation Surface @end
 
+static struct { _Atomic uint64_t since; uint64_t nr; int tid; char comm[16]; } inside[64];
 static NSMutableDictionary<NSNumber *, id> *things;         /* contexts, surfaces, images by number */
 static int next_thing;
 static pthread_mutex_t things_m = PTHREAD_MUTEX_INITIALIZER;
@@ -245,7 +246,7 @@ static void my_ImageTexture(GLenum target, void *image) {
     if (i->video) {
         videos = true;
         static _Atomic int told;
-        if (atomic_fetch_add(&told, 1) < 5) k_say("gpu: a picture of a camera or video, %dx%d of kind %d in a buffer of %zux%zu", i->w, i->h, i->video, IOSurfaceGetWidth(i->surface), IOSurfaceGetHeight(i->surface));
+        if (atomic_fetch_add(&told, 1) < 5) k_say("gpu: a picture of a camera or video, %dx%d of kind %d in a buffer of %zux%zu", i->w, i->h, i->video, i->surface ? IOSurfaceGetWidth(i->surface) : (size_t)i->stride / 4, i->surface ? IOSurfaceGetHeight(i->surface) : (size_t)(i->held->size / (uint64_t)MAX(i->stride, 1)));
         @synchronized (c->group) { [c->group->textures removeObjectForKey:@(t)]; }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i->w, i->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -384,6 +385,14 @@ static void make_copier(Context *c) {
     c->copier_swap = glGetUniformLocation(c->copier, "swap");
     glGenVertexArrays(1, &c->copier_vao);
 }
+/* A video's picture in plain memory (no IOSurface): painted from a copy (paint) */
+static Image *video_image_of(int fd, int w, int h, int stride, int kind) {
+    k_file *f = k_fd(fd);
+    if (!f || f->ops != &k_shm_ops || !k_shm_memory(f) || stride < w || w <= 0 || h <= 0) { if (f) k_put(f); return nil; }
+    Image *i = [Image new];
+    i->held = f, i->w = w, i->h = h, i->stride = stride, i->video = kind;
+    return i;
+}
 static Image *image_of(int fd, int w, int h, int stride, bool swapped) {
     k_file *f = k_fd(fd);
     IOSurfaceRef s = f && f->ops == &k_shm_ops ? k_shm_surface(f) : NULL;
@@ -434,11 +443,22 @@ static bool paint(Context *c, Image *i, GLuint t) {
         if (!ok) { char why[600] = ""; glGetProgramInfoLog(c->painter, sizeof why, NULL, why); k_say("gpu: the painter of video does not link: %s", why); }
         c->painter_how = glGetUniformLocation(c->painter, "how"), c->painter_size = glGetUniformLocation(c->painter, "size");
     }
-    Image *raw = [Image new];
-    raw->surface = (IOSurfaceRef)CFRetain(i->surface), raw->w = (int)IOSurfaceGetWidth(i->surface), raw->h = (int)IOSurfaceGetHeight(i->surface);
-    GLuint from, f;
+    GLuint from, f; bool ok; int line;
     glGenTextures(1, &from), glBindTexture(GL_TEXTURE_2D, from);
-    bool ok = texture_from(c, raw);
+    if (i->surface) {
+        Image *raw = [Image new];
+        raw->surface = (IOSurfaceRef)CFRetain(i->surface), raw->w = (int)IOSurfaceGetWidth(i->surface), raw->h = (int)IOSurfaceGetHeight(i->surface);
+        ok = texture_from(c, raw), line = (int)IOSurfaceGetBytesPerRow(i->surface);
+    } else {                                /* a video's buffer from gralloc: plain memory, no IOSurface (drivers/disp.h d_android) - copied, four bytes a point */
+        const uint8_t *p = k_shm_memory(i->held); int rows = i->stride > 0 ? (int)MIN(i->held->size / (uint64_t)i->stride, 16384) : 0;
+        line = i->stride, ok = p && rows > 0 && i->stride % 4 == 0 && i->stride / 4 <= 16384;
+        if (ok) {
+            GLint row, align, unpack; glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row), glGetIntegerv(GL_UNPACK_ALIGNMENT, &align), glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0), glPixelStorei(GL_UNPACK_ROW_LENGTH, 0), glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i->stride / 4, rows, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, p);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack), glPixelStorei(GL_UNPACK_ROW_LENGTH, row), glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+        }
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glGenFramebuffers(1, &f), glBindFramebuffer(GL_FRAMEBUFFER, f);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
@@ -446,7 +466,7 @@ static bool paint(Context *c, Image *i, GLuint t) {
     if (ok) {
         glViewport(0, 0, i->w, i->h), glColorMask(1, 1, 1, 1);
         glUseProgram(c->painter), glBindVertexArray(c->copier_vao);
-        glUniform4i(c->painter_how, (GLint)IOSurfaceGetBytesPerRow(i->surface), i->video >= 26, i->video & 1, i->h >= 720 || i->w >= 1280), glUniform2i(c->painter_size, i->w, i->h);
+        glUniform4i(c->painter_how, (GLint)line, i->video >= 26, i->video & 1, i->h >= 720 || i->w >= 1280), glUniform2i(c->painter_size, i->w, i->h);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     glDeleteFramebuffers(1, &f), glDeleteTextures(1, &from);
@@ -546,7 +566,11 @@ static int64_t other(uint64_t n, const uint64_t *a) {
             return 0;
         }
         case GPU_SHOW: return show_surface(thing(a[0], Surface.class), image_of((int)a[1], (int)a[2], (int)a[3], (int)a[4], a[5]));
-        case GPU_IMAGE: { Image *i = image_of((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4]); if (i && a[5] >= 24 && a[5] <= 27) i->video = (int)a[5]; return i ? keep(i) : -L_EINVAL; }
+        case GPU_IMAGE: {
+            bool video = a[5] >= 24 && a[5] <= 27; k_file *f = k_fd((int)a[0]); bool plain = f && f->ops == &k_shm_ops && !k_shm_surface(f); if (f) k_put(f);
+            Image *i = video && plain ? video_image_of((int)a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[5]) : image_of((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4]);
+            if (i && video) i->video = (int)a[5], i->stride = (int)a[3];
+            return i ? keep(i) : -L_EINVAL; }
         case GPU_FENCE: if (C()) glFlush(); return -1;
         }
         return -L_ENOSYS;
@@ -576,7 +600,20 @@ int64_t k_gpu(k_thread *t, uint64_t nr) {
     dispatch_once(&key_once, ^{ pthread_key_create(&key, free); });
     if (!stack) { stack = valloc(SIZE); pthread_setspecific(key, stack); }
     const uint64_t x[8] = { (uint64_t)t, nr };
-    return (int64_t)((caller)k_gpu_call)(gpu, x, NULL, NULL, 0, stack + SIZE);
+    /* Calls that take long or never come back (render_service stopped after 2-3 pictures on Linux, builds 12-15: one GPU_SHOW never came back) */
+    int slot = -1; for (int k = 0; k < (int)LEN(inside) && slot < 0; k++) { uint64_t z = 0; if (atomic_compare_exchange_strong(&inside[k].since, &z, k_now())) slot = k; }
+    if (slot >= 0) inside[slot].nr = nr, inside[slot].tid = t->tid, memcpy(inside[slot].comm, PROC->comm, 16);
+    int64_t r = (int64_t)((caller)k_gpu_call)(gpu, x, NULL, NULL, 0, stack + SIZE);
+    if (slot >= 0) {
+        uint64_t took = k_now() - inside[slot].since; atomic_store(&inside[slot].since, 0);
+        static _Atomic int told; if (took > 1000000000ull && atomic_fetch_add(&told, 1) < 40) k_say("gpu: call %#llx of %.16s[%d] took %llu ms", (unsigned long long)nr, PROC->comm, t->tid, (unsigned long long)(took / 1000000));
+    }
+    return r;
+}
+/* msh.c, every 10 s: calls that have not come back for 5 s */
+void k_gpu_stuck_say(void) {
+    static _Atomic int told; uint64_t now = k_now();
+    for (int k = 0; k < (int)LEN(inside); k++) { uint64_t since = inside[k].since; if (since && now - since > 5000000000ull && atomic_fetch_add(&told, 1) < 30) k_say("gpu: %.16s[%d] has been in call %#llx for %llu ms", inside[k].comm, inside[k].tid, (unsigned long long)inside[k].nr, (unsigned long long)((now - since) / 1000000)); }
 }
 void k_gpu_thread_gone(void) { if (current_c || current_s) { @autoreleasepool { glFlush(), [EAGLContext setCurrentContext:nil], set_current(nil, nil); } k_grade(0); } }
 /* A program has ended: what it did not give back. */

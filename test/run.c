@@ -174,7 +174,7 @@ int main(int argc, char **argv) {
         if (harbor_boot(why, sizeof why) < 0) { fprintf(stderr, "%s\n", why); return 1; }
         if (getenv("HARBOR_SETTLE")) harbor_settle("America/Detroit", "en-Latn-US", false, why, sizeof why);
         if (getenv("HARBOR_SAMPLE")) { pthread_t t; pthread_create(&t, NULL, sampler, NULL); }
-        for (int ms = 0; (code = harbor_wait(1, -1)) == 124 && ms < seconds * 1000; ms += 100) { usleep(100000); if (ms % 20000 == 19900 && getenv("HARBOR_PICTURE")) save_picture(getenv("HARBOR_PICTURE")); if (ms % 5000 == 4900 && getenv("HARBOR_PICTURES")) { char pp[1200]; snprintf(pp, sizeof pp, "%s/t%03d.ppm", getenv("HARBOR_PICTURES"), (ms + 100) / 1000); save_picture(pp); } if (getenv("HARBOR_HAND")) hand(getenv("HARBOR_HAND"), getenv("HARBOR_PICTURE")); }
+        for (int ms = 0; (code = harbor_wait(1, -1)) == 124 && ms < seconds * 1000; ms += 100) { usleep(100000); if (ms % 20000 == 19900 && getenv("HARBOR_PICTURE")) save_picture(getenv("HARBOR_PICTURE")); if (ms % 5000 == 4900 && getenv("HARBOR_PICTURES")) { char pp[1200]; snprintf(pp, sizeof pp, "%s/t%03d.ppm", getenv("HARBOR_PICTURES"), (ms + 100) / 1000); save_picture(pp); } if (getenv("HARBOR_HAND")) hand(getenv("HARBOR_HAND"), getenv("HARBOR_PICTURE")); if (getenv("HARBOR_THREADS") && ms % 30000 == 29900) { void harbor_say_threads(const char *); harbor_say_threads(getenv("HARBOR_THREADS")); } }
         if (getenv("HARBOR_PICTURE")) save_picture(getenv("HARBOR_PICTURE"));
         uint64_t m[4]; harbor_memory(m);
         harbor_sampled(text, sizeof text);

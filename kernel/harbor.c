@@ -49,6 +49,18 @@ void k_refused(const char *what) {
     unlock(&refused_l);
     if (new) k_say("refused to run unconverted code: %s (asked by %s; without JIT iOS would end the app over it)", what, who);
 }
+/* A process whose code could not be placed again where it had it, when it came back in after another copy (share.c): ended, and listed with
+ * the refusals. */
+void k_code_lost(k_process *p, const char *name, uint64_t at) {
+    char w[160]; snprintf(w, sizeof w, "code of %s at %#llx could not be placed again: %s[%d] ended (SIGKILL)", name ? name : "a program", (unsigned long long)at, p->comm, p->pid);
+    lock(&refused_l);
+    int i = 0;
+    while (i < n_refused && strncmp(refused[i].what, w, sizeof refused[i].what - 1)) i++;
+    if (i == n_refused && i < (int)LEN(refused)) { n_refused++; snprintf(refused[i].what, sizeof refused[i].what, "%s", w); memcpy(refused[i].who, p->comm, 16); }
+    if (i < n_refused) refused[i].n++;
+    unlock(&refused_l);
+    k_say("harbor: %s; running it would make iOS end the app", w);
+}
 /* What apps (copies of appspawn running no program of their own) tell the log: the first 120 lines and the last 120, kept for the report, since
  * the middle of the log is cut out of a long one and an app's first words are what tell why it could not start. */
 static char app_first[120][240], app_last[120][240]; static int app_first_n, app_last_n; static k_lock app_l = K_LOCK_INIT;

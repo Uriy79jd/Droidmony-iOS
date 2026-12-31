@@ -73,8 +73,21 @@ const char *k_port_describe(uint64_t at) {          /* the host's line of /proc/
     fclose(f);
     return line;
 }
+/* As port_apple.c's: code that is still there is kept (with HARBOR_IOS_CODE=1, host_pages.c, it cannot be replaced, as on the iPhone), and a
+ * place that holds code is never emptied to try again (on the iPhone that took the code's rights away for good: build 15).
+ * HARBOR_OLD_CODE_PLACING=1: as build 15 did it, to show what happened. */
+bool k_host_same_code(void *at, size_t len, int fd, off_t off);
+bool k_host_any_code(void *at, size_t len);
+bool k_port_old_placing(void) { static int o = -1; if (o < 0) { const char *e = getenv("HARBOR_OLD_CODE_PLACING"); o = e && *e == '1'; } return o; }
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) {
-    return mmap((void *)at, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, packs[pack], (off_t)off) != MAP_FAILED;
+    if (!k_port_old_placing() && k_host_same_code((void *)at, len, packs[pack], (off_t)off)) return true;
+    if (mmap((void *)at, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, packs[pack], (off_t)off) != MAP_FAILED) return true;
+    int e = errno;
+    if (!k_port_old_placing() && k_host_any_code((void *)at, len)) { k_say("code at %#llx+%#llx cannot be placed: other code is there (%d)", (unsigned long long)at, (unsigned long long)len, e); return false; }
+    int f = munmap((void *)at, len);
+    if (mmap((void *)at, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, packs[pack], (off_t)off) != MAP_FAILED) return true;
+    k_say("mapping %#llx+%#llx again: %d, then %d and %d", (unsigned long long)at, (unsigned long long)len, e, f, errno);
+    return false;
 }
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len) {
     while (len) { ssize_t n = pread(packs[pack], to, len, (off_t)off); if (n <= 0) return; to = (char *)to + n, off += (uint64_t)n, len -= (uint64_t)n; }

@@ -196,7 +196,7 @@ static int look(k_place *p, bool want) {        /* what is at p->real */
 
 static int read_link(k_place *p, char *out, size_t n) {
     if (p->stock) return snprintf(out, n, "%s", p->stock->link);
-    if (!strncmp(p->real, "/proc", 5) || !strncmp(p->real, "/sys/", 5)) { k_proc_kind(p->real, out, n); return (int)strlen(out); }
+    if (below(p->real, "/proc", 5) || !strncmp(p->real, "/sys/", 5)) { k_proc_kind(p->real, out, n); return (int)strlen(out); }
     char h[NAME * 2]; host_path(p->real, h);
     ssize_t l = readlink(h, out, n - 1);
     if (l < 0) return -1;
@@ -409,7 +409,7 @@ static void dir_read(k_dir *d) {
     dir_forget(d);
     d->read = true;
     add_entry(d, 'd', "."), add_entry(d, 'd', "..");
-    if (!strncmp(d->real, "/proc", 5) || (!strncmp(d->real, "/sys", 4) && d->real[4] != 't')) { k_proc_list(d->real, add_entry, d); return; }
+    if (below(d->real, "/proc", 5) || below(d->real, "/sys", 4)) { k_proc_list(d->real, add_entry, d); return; }
     if (!fixed_part(d->real)) {
         char h[NAME * 2]; host_path(d->real, h);
         DIR *o = opendir(h);
@@ -420,7 +420,7 @@ static void dir_read(k_dir *d) {
             d->e[d->n++] = (k_dirent){ strdup(e->d_name), e->d_type == DT_DIR ? 'd' : e->d_type == DT_LNK ? 'l' : 'f' };
         }
         if (o) closedir(o);
-        if (!strncmp(d->real, "/dev", 4)) k_dev_list(d->real, add_entry, d);
+        if (below(d->real, "/dev", 4)) k_dev_list(d->real, add_entry, d);
     }
     node *x = find(d->real);
     int before = d->n;
@@ -506,7 +506,7 @@ static int64_t open_place(k_place *p, uint32_t flags, uint32_t mode, k_file **ou
     if (!p->kind) {
         if (!(flags & O_L_CREAT)) return -L_ENOENT;
         if (fixed_part(p->real) || p->ro) return -L_EROFS;
-        if (!strncmp(p->real, "/proc", 5) || !strncmp(p->real, "/sys/", 5)) return -L_ENOENT;
+        if (below(p->real, "/proc", 5) || !strncmp(p->real, "/sys/", 5)) return -L_ENOENT;
         host_path(p->real, h);
         int fd = open(h, (host_flags(flags) & ~O_WRONLY) | O_RDWR | O_CREAT, 0600);
         if (fd < 0 && errno == ENOENT) { make_parents(p->real); fd = open(h, (host_flags(flags) & ~O_WRONLY) | O_RDWR | O_CREAT, 0600); }
@@ -569,7 +569,7 @@ int64_t k_open(const char *path, uint32_t flags, uint32_t mode, k_file **out) {
 }
 
 static int64_t may_change(k_place *p) {
-    if (!strncmp(p->real, "/proc", 5) || (!strncmp(p->real, "/sys", 4) && (p->real[4] == '/' || !p->real[4]))) return -L_EPERM;
+    if (below(p->real, "/proc", 5) || below(p->real, "/sys", 4)) return -L_EPERM;
     return fixed_part(p->real) || p->ro ? -L_EROFS : 0;
 }
 static int64_t make_dir(k_place *p, uint32_t mode) {
@@ -622,7 +622,7 @@ static int64_t remove_place(k_place *p, bool dir) {
 }
 static int64_t change_attr(k_place *p, const uint32_t *mode, const uint32_t *uid, const uint32_t *gid) {
     if (!p->kind) return -L_ENOENT;
-    if (p->kind == 'C' || !strncmp(p->real, "/proc", 5) || !strncmp(p->real, "/sys/", 5)) return 0;
+    if (p->kind == 'C' || below(p->real, "/proc", 5) || !strncmp(p->real, "/sys/", 5)) return 0;
     if (fixed_part(p->real)) return -L_EROFS;
     char h[NAME * 2]; host_path(p->real, h);
     if (p->stock) { make_parents(p->real); if (p->kind == 'D') mkdir(h, 0700); }       /* a folder of the root that nobody wrote into yet */
@@ -798,7 +798,7 @@ void k_stat_file(k_file *f, struct l_stat *s) {
 
 static int64_t put_statfs(uint64_t to, const char *real) {
     struct statvfs v; statvfs(k_root, &v);
-    uint64_t b[15] = { !strncmp(real, "/sys/fs/selinux", 15) ? 0xF97CFF8C : !strncmp(real, "/proc", 5) ? 0x9FA0 : !strncmp(real, "/dev", 4) ? 0x01021994 : 0xEF53, 4096 };      /* SELinux: proc_fs.c */
+    uint64_t b[15] = { !strncmp(real, "/sys/fs/selinux", 15) ? 0xF97CFF8C : below(real, "/proc", 5) ? 0x9FA0 : below(real, "/dev", 4) ? 0x01021994 : 0xEF53, 4096 };      /* SELinux: proc_fs.c */
     uint64_t f = v.f_frsize ? v.f_frsize : 4096;
     b[2] = (uint64_t)v.f_blocks * f / 4096, b[3] = (uint64_t)v.f_bfree * f / 4096, b[4] = (uint64_t)v.f_bavail * f / 4096, b[5] = v.f_files, b[6] = v.f_ffree, b[8] = 255, b[9] = 4096;
     memcpy((void *)to, b, 120);
@@ -828,7 +828,7 @@ static int64_t xattr(uint64_t nr, const uint64_t *a) {
     } else {
         r = at_place(-100, a[0], 0, form == 0, p);
         if (r >= 0 && !p->kind) r = -L_ENOENT;
-        if (r >= 0 && !p->stock && (p->kind == 'F' || p->kind == 'D') && strncmp(p->real, "/proc", 5) && strncmp(p->real, "/sys/", 5)) host_path(p->real, h);
+        if (r >= 0 && !p->stock && (p->kind == 'F' || p->kind == 'D') && !below(p->real, "/proc", 5) && strncmp(p->real, "/sys/", 5)) host_path(p->real, h);
     }
     free(p);
     if (r < 0) return r;

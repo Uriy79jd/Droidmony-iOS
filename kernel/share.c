@@ -57,7 +57,9 @@ static bool take_out(k_memory *m, k_process *p) {
     return true;
 }
 static void bring_in(k_memory *m, k_process *p) {
-    k_restore_memory(m, p->away);
+    /* Code of p that could not be placed again (a part of it gone): running into it on the iPhone ends the app, every program with it
+     * (build 15). So p ends here, before any of its threads goes on: SIGKILL, which no handler of its own can catch and go on from. */
+    if (k_restore_memory(m, p->away)) { lock(&k_tasks); k_signal_process(p, 9, (const int64_t[4]){ 0x80, 0, 0, 0 }); unlock(&k_tasks); }
     p->away = NULL, p->since = p->last_in = k_now(), m->live = p, m->rests = 0;
     atomic_fetch_add(&p->swaps_in, 1);
     k_thaw(p);

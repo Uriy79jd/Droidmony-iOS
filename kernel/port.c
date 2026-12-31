@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <fcntl.h>
 #ifdef __APPLE__
 #include <sys/ucontext.h>
 #define X(uc, i) (*((uint64_t *)&(uc)->uc_mcontext->__ss + (i)))
@@ -68,6 +69,10 @@ static void on_full(int sig, siginfo_t *si, void *ctx) {
     t->full = false;
 }
 
+#ifdef __linux__
+bool k_host_code_gone(uint64_t at);
+_Atomic int k_ios_ends;
+#endif
 static void go_on(jmp_buf *where) { _longjmp(*where, 1); }
 
 static void on_fault(int sig, siginfo_t *si, void *ctx) {
@@ -82,6 +87,13 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
 #endif
         t->fault_code = sig == SIGSEGV && si->si_code == 1 ? 1 : sig == SIGTRAP || sig == SIGILL ? 1 : 2;
         t->fault_at = (uint64_t)si->si_addr, t->fault_host_code = si->si_code;
+#ifdef __linux__
+        /* HARBOR_IOS_CODE=1 (host_pages.c): a place that was code and lost its rights. Here a SIGSEGV; on the iPhone the end of the whole app */
+        if (k_host_code_gone((uint64_t)PC(uc)) && atomic_fetch_add(&k_ios_ends, 1) < 8) {
+            char w[200]; int n = snprintf(w, sizeof w, "kernel: iPhone: iOS would end the whole app here (CODESIGNING, invalid page): %s[%d] runs at %#llx, code whose rights were taken away\n", t->proc->comm, t->proc->pid, (unsigned long long)PC(uc));
+            k_out(3, w, (size_t)n);
+        }
+#endif
         divert(t, uc);
         return;
     }
@@ -96,6 +108,16 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
     k_out(3, why, (size_t)n);
     if (write(2, why, (size_t)n)) { }
     if (harbor_crash_hook) harbor_crash_hook(sig, si, ctx);         /* the app's own record of it (app/early.c), for the next start */
+#ifdef __linux__
+    {   /* Linux test only: which file the crash and its callers are in (frame pointers) */
+        uint64_t at[10] = { (uint64_t)PC(uc), X(uc, 30) }; int k = 2; uint64_t *fp = (uint64_t *)X(uc, 29);
+        for (; k < 10 && fp && !((uintptr_t)fp & 7); k++) { uint64_t nx[2]; if (!k_copy(nx, fp, 16)) break; at[k] = nx[1]; fp = (uint64_t *)nx[0]; }
+        char m[256]; FILE *f = fopen("/proc/self/maps", "r");
+        while (f && fgets(m, sizeof m, f)) { unsigned long long lo, hi, off; char perm[8], path[200] = ""; if (sscanf(m, "%llx-%llx %7s %llx %*s %*s %199s", &lo, &hi, perm, &off, path) < 4) continue;
+            for (int i = 0; i < k; i++) if (at[i] >= lo && at[i] < hi) { char w[320]; int q = snprintf(w, sizeof w, "kernel: crash frame %d %#llx = %s+%#llx\n", i, (unsigned long long)at[i], path, (unsigned long long)(at[i] - lo + off)); if (write(2, w, (size_t)q)) { } } }
+        if (f) fclose(f);
+    }
+#endif
     signal(sig, SIG_DFL);
 }
 
@@ -112,6 +134,12 @@ bool k_try(void (*fn)(void *), void *arg) {
 }
 bool k_copy(void *to, const void *from, uint64_t n) {
     k_thread *t = k_self();
+#ifdef __linux__
+    if (!t) {                               /* a thread of the Linux test's own (harbor_say_threads): read where a fault cannot happen */
+        static int mem = -1; if (mem < 0) mem = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+        return mem >= 0 && pread(mem, to, n, (off_t)(uintptr_t)from) == (ssize_t)n;
+    }
+#endif
     jmp_buf here, *old = t->bad_address;
     if (_setjmp(here)) { t->bad_address = old; return false; }
     t->bad_address = &here;

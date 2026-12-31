@@ -23,6 +23,8 @@ static const struct { const char *name, *stack; } names[] = {
 #undef GL
 };
 static void *functions[LEN(names)];
+static struct { char comm[16]; uint64_t n; } drew[32]; static k_lock drew_l = K_LOCK_INIT;
+static struct { _Atomic uint64_t since; uint64_t nr; int tid; char comm[16]; } inside[64];
 
 /* ---- the host's EGL and OpenGL ES ---- */
 static void *(*egl_proc)(const char *);
@@ -83,7 +85,7 @@ static bool host(void) {
 typedef struct group group;
 typedef struct { int kind; int owner; } thing_head;
 enum { K_CONTEXT = 1, K_SURFACE, K_IMAGE, UNITS = 32, MAXT = 65536 };
-typedef struct { k_file *held; int w, h, stride; bool swapped; } image;
+typedef struct { k_file *held; int w, h, stride; bool swapped; int video; } image;      /* video: HarmonyOS' format 24-27 (YUV 4:2:0), as gpu_apple.m paints it */
 typedef struct tex_image { GLuint tex; image *i; struct tex_image *next; } tex_image;
 typedef struct names_of { GLuint id; char *list; struct names_of *next; } names_of;       /* external samplers of a shader or program, "a b " */
 struct group { int refs; pthread_mutex_t m; tex_image *images; names_of *shaders, *programs; };
@@ -148,9 +150,40 @@ static void my_InvalidateSubFramebuffer(GLenum target, GLsizei n, const GLenum *
 static void my_GetFramebufferAttachmentParameteriv(GLenum target, GLenum a, GLenum what, GLint *v) { glGetFramebufferAttachmentParameteriv(target, part(a), what, v); }
 
 /* ---- buffers of the system as textures: copied in whenever they are bound, since they change under the same name ---- */
+/* A video's picture (brightness first, colours after it) made into four bytes a point, as gpu_apple.m's painter does on the GPU */
+static uint8_t *yuv_points(const image *i, const uint8_t *p) {
+    int w = i->w, h = i->h, st = i->stride, hh = (h + 1) & ~1; bool planar = i->video >= 26, vfirst = i->video & 1, hd = h >= 720 || w >= 1280;
+    uint64_t need = planar ? (uint64_t)st * hh * 2 : (uint64_t)st * hh * 3 / 2;
+    if (w <= 0 || h <= 0 || st < w || need > i->held->size) return NULL;
+    uint8_t *o = malloc((size_t)w * (size_t)h * 4); if (!o) return NULL;
+    const uint8_t *c0 = p + (uint64_t)st * hh;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        int a, b, hx = x / 2, hy = y / 2;
+        if (!planar) { const uint8_t *q = c0 + (uint64_t)hy * st + hx * 2; a = q[0], b = q[1]; }
+        else { const uint8_t *q = c0 + (uint64_t)hy * (st / 2) + hx; a = q[0], b = q[(uint64_t)(st / 2) * ((h + 1) / 2)]; }
+        float Y = (p[(uint64_t)y * st + x] - 16) / 219.0f, U = ((vfirst ? b : a) - 128) / 224.0f, V = ((vfirst ? a : b) - 128) / 224.0f;
+        float R = hd ? Y + 1.5748f * V : Y + 1.402f * V, G = hd ? Y - 0.1873f * U - 0.4681f * V : Y - 0.3441f * U - 0.7141f * V, B = hd ? Y + 1.8556f * U : Y + 1.772f * U;
+        uint8_t *d = o + ((size_t)y * w + x) * 4;
+        d[0] = (uint8_t)(MIN(MAX(R, 0.0f), 1.0f) * 255), d[1] = (uint8_t)(MIN(MAX(G, 0.0f), 1.0f) * 255), d[2] = (uint8_t)(MIN(MAX(B, 0.0f), 1.0f) * 255), d[3] = 255;
+    }
+    return o;
+}
 static void upload(image *i) {
     const uint8_t *p = k_shm_memory(i->held);
     if (!p) return;
+    if (i->video) {                         /* before: read as four bytes a point, past the end of the buffer -> Mesa crashed (boot16H/I, the boot video) */
+        uint8_t *o = yuv_points(i, p);
+        static _Atomic int told;
+        if (atomic_fetch_add(&told, 1) < 5) k_say("gpu: a picture of a video, %dx%d of kind %d, %d a line: %s", i->w, i->h, i->video, i->stride, o ? "painted" : "does not fit its buffer");
+        GLint row, align, unpack; glGetIntegerv(UNPACK_ROW_LENGTH, &row), glGetIntegerv(UNPACK_ALIGNMENT, &align), glGetIntegerv(UNPACK_BUFFER_BINDING, &unpack);
+        glBindBuffer(PIXEL_UNPACK, 0), glPixelStorei(UNPACK_ROW_LENGTH, 0), glPixelStorei(UNPACK_ALIGNMENT, 4);
+        glTexImage2D(TEX2D, 0, RGBA, o ? i->w : 1, o ? i->h : 1, 0, RGBA, UBYTE, o ? o : (const uint8_t[4]){ 0, 0, 0, 255 });
+        glTexParameteri(TEX2D, SWIZZLE_R, RED), glTexParameteri(TEX2D, SWIZZLE_B, BLUE);
+        glBindBuffer(PIXEL_UNPACK, (GLuint)unpack), glPixelStorei(UNPACK_ROW_LENGTH, row), glPixelStorei(UNPACK_ALIGNMENT, align);
+        free(o);
+        return;
+    }
+    if ((uint64_t)i->stride * (uint64_t)i->h > i->held->size || i->stride < i->w * 4) { k_say("gpu: a buffer of %dx%d, %d a line, is bigger than its memory", i->w, i->h, i->stride); return; }
     GLint row, align, unpack, rows, pixels;
     glGetIntegerv(UNPACK_ROW_LENGTH, &row), glGetIntegerv(UNPACK_ALIGNMENT, &align), glGetIntegerv(UNPACK_BUFFER_BINDING, &unpack), glGetIntegerv(UNPACK_SKIP_ROWS, &rows), glGetIntegerv(UNPACK_SKIP_PIXELS, &pixels);
     glBindBuffer(PIXEL_UNPACK, 0), glPixelStorei(UNPACK_ROW_LENGTH, i->stride / 4), glPixelStorei(UNPACK_ALIGNMENT, 4), glPixelStorei(UNPACK_SKIP_ROWS, 0), glPixelStorei(UNPACK_SKIP_PIXELS, 0);
@@ -383,7 +416,24 @@ static int64_t show_surface(surface *s, image *i) {
     glBindFramebuffer(READ_FB, (GLuint)read), glBindBuffer(PIXEL_PACK, (GLuint)pack), glPixelStorei(PACK_ROW_LENGTH, row), glPixelStorei(PACK_ALIGNMENT, align);
     static _Atomic int told;
     if (atomic_fetch_add(&told, 1) < 5) k_say("gpu: a picture of %dx%d went to a window's buffer", w, h);
+    lock(&drew_l);
+    int k = 0; while (k < (int)LEN(drew) && drew[k].n && strncmp(drew[k].comm, PROC->comm, 16)) k++;
+    if (k < (int)LEN(drew)) { if (!drew[k].n) memcpy(drew[k].comm, PROC->comm, 16); drew[k].n++; }
+    unlock(&drew_l);
     return 0;
+}
+void k_gpu_stuck_say(void) {             /* as gpu_apple.m; here the screen line of msh.c says it too */
+    static _Atomic int told; uint64_t now = k_now();
+    for (int k = 0; k < (int)LEN(inside); k++) { uint64_t since = inside[k].since; if (since && now - since > 5000000000ull && atomic_fetch_add(&told, 1) < 30) k_say("gpu: %.16s[%d] has been in call %#llx for %llu ms", inside[k].comm, inside[k].tid, (unsigned long long)inside[k].nr, (unsigned long long)((now - since) / 1000000)); }
+}
+/* Who drew how many pictures into windows (Linux tests: msh.c says it every 10 s) */
+void k_gpu_drawn(char *out, size_t room) {
+    size_t at = 0; *out = 0;
+    lock(&drew_l);
+    for (int k = 0; k < (int)LEN(drew) && drew[k].n && at < room; k++) at += (size_t)snprintf(out + at, room - at, " %.16s %llu", drew[k].comm, (unsigned long long)drew[k].n);
+    unlock(&drew_l);
+    uint64_t now = k_now();
+    for (int k = 0; k < (int)LEN(inside) && at < room; k++) { uint64_t since = inside[k].since; if (since && now - since > 2000000000ull) at += (size_t)snprintf(out + at, room - at, "; %.16s[%d] in gpu call %#llx (%s) for %llu ms", inside[k].comm, inside[k].tid, (unsigned long long)inside[k].nr, inside[k].nr >= GPU_GL && inside[k].nr - GPU_GL < LEN(names) ? names[inside[k].nr - GPU_GL].name : "", (unsigned long long)((now - since) / 1000000)); }
 }
 static bool image_of(int fd, int w, int h, int stride, bool swapped, image *out) {
     k_file *f = k_fd(fd);
@@ -428,7 +478,7 @@ static int64_t other(uint64_t n, const uint64_t *a) {
         return 0;
     }
     case GPU_SHOW: { image i; if (!image_of((int)a[1], (int)a[2], (int)a[3], (int)a[4], a[5], &i)) return -L_EINVAL; int64_t r = show_surface(thing(a[0], K_SURFACE), &i); k_put(i.held); return r; }
-    case GPU_IMAGE: { imagething *x = calloc(1, sizeof *x); x->h.kind = K_IMAGE; if (!image_of((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], &x->i)) { free(x); return -L_EINVAL; } return keep(x); }
+    case GPU_IMAGE: { imagething *x = calloc(1, sizeof *x); x->h.kind = K_IMAGE; if (!image_of((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], &x->i)) { free(x); return -L_EINVAL; } if (a[5] >= 24 && a[5] <= 27) x->i.video = (int)a[5]; return keep(x); }
     case GPU_FENCE: if (cur) glFlush(); return -1;
     }
     return -L_ENOSYS;
@@ -451,7 +501,15 @@ int64_t k_gpu(k_thread *t, uint64_t nr) {
     enum { SIZE = 4 << 20 };                /* Mesa needs more than a thread of a program has */
     if (!stack) stack = malloc(SIZE);
     const uint64_t x[8] = { (uint64_t)t, nr };
-    return (int64_t)((caller)k_gpu_call)((void *)gpu, x, NULL, NULL, 0, stack + SIZE);
+    /* Linux tests: which calls take long or never come back (msh.c says it every 10 s with k_gpu_drawn) */
+    int slot = -1; for (int k = 0; k < (int)LEN(inside) && slot < 0; k++) { uint64_t z = 0; if (atomic_compare_exchange_strong(&inside[k].since, &z, k_now())) slot = k; }
+    if (slot >= 0) inside[slot].nr = nr, inside[slot].tid = t->tid, memcpy(inside[slot].comm, PROC->comm, 16);
+    int64_t r = (int64_t)((caller)k_gpu_call)((void *)gpu, x, NULL, NULL, 0, stack + SIZE);
+    if (slot >= 0) {
+        uint64_t took = k_now() - inside[slot].since; atomic_store(&inside[slot].since, 0);
+        static _Atomic int told; if (took > 1000000000ull && atomic_fetch_add(&told, 1) < 40) k_say("gpu: call %#llx (%s) of %.16s[%d] took %llu ms", (unsigned long long)nr, nr >= GPU_GL && nr - GPU_GL < LEN(names) ? names[nr - GPU_GL].name : "", PROC->comm, t->tid, (unsigned long long)(took / 1000000));
+    }
+    return r;
 }
 void k_gpu_thread_gone(void) { if (cur) { glFlush(); eglMakeCurrent_(display, NULL, NULL, NULL); cur = NULL, cur_s = NULL; } }
 void k_gpu_gone(int pid) {

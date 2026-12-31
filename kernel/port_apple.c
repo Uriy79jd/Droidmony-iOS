@@ -227,11 +227,54 @@ void k_port_addresses(void) {
     FREE(k_port_top())
     k_say("address space: %llu MB free, %llu MB in one piece:%s", whole >> 20, longest >> 20, n ? text : "");
 }
+/* What the host has at at: where that entry begins and ends, its rights, and which memory object at which offset (at at). */
+typedef struct { uint64_t lo, hi, off; uint32_t obj; int prot; } host_entry;
+static bool entry_at(uint64_t at, host_entry *h) {
+    vm_address_t a = (vm_address_t)at; vm_size_t s = 0; natural_t depth = 0; vm_region_submap_info_data_64_t i;
+    for (int k = 0; k < 4; k++) {
+        mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(ME, &a, &s, &depth, (vm_region_recurse_info_t)&i, &c)) return false;
+        if (!i.is_submap) break;
+        depth++;
+    }
+    if (a > at || i.is_submap) return false;
+    h->lo = a, h->hi = a + s, h->off = i.offset + (at - a), h->obj = i.object_id, h->prot = i.protection;
+    return true;
+}
+/* Does code lie anywhere in [at, at + len)? On the iPhone such a place is the pack's for good ("memory rules" at the start: a mapping over code
+ * fails with 2; vm_deallocate there gives 0 but only takes every right away, ---/---, and the place stays taken: vm_allocate 3). */
+static bool any_code(uint64_t at, uint64_t len) {
+    for (uint64_t x = at; x < at + len;) {
+        vm_address_t a = (vm_address_t)x; vm_size_t s = 0; vm_region_basic_info_data_64_t i; mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o = MACH_PORT_NULL;
+        if (vm_region_64(ME, &a, &s, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&i, &c, &o) || a >= at + len) return false;
+        if ((i.protection | i.max_protection) & VM_PROT_EXECUTE) return true;
+        x = a + s;
+    }
+    return false;
+}
+/* Is [at, at + len) still exactly this part of the pack, runnable? Then it stays: placing it again is not needed, and on the iPhone not
+ * possible (build 15: i.hmos.location came back in after a sibling of appspawn's had been in, 19 of its libraries were "placed again", each
+ * vm_remap over the code still there failed with 2, the vm_deallocate that followed took the code's rights away, and the next jump into one of
+ * them made iOS end the app: CODESIGNING, invalid page at libsafetydetect_napi.z.so, ---/---). */
+static _Atomic int object_said;
+static bool same_code(uint64_t at, const char *from, uint64_t len) {
+    for (uint64_t x = at; x < at + len;) {
+        host_entry h, p;
+        if (!entry_at(x, &h) || !entry_at((uint64_t)(uintptr_t)from + (x - at), &p)) return false;
+        if (!(h.prot & VM_PROT_EXECUTE) || h.off != p.off) return false;
+        if (h.obj != p.obj && atomic_fetch_add(&object_said, 1) < 4) k_say("code at %#llx: pack's page at its offset, another object number (%#x, %#x): kept", (unsigned long long)x, h.obj, p.obj);
+        uint64_t step = MIN(h.hi - x, p.hi - ((uint64_t)(uintptr_t)from + (x - at)));
+        if (!step) return false;
+        x += step;
+    }
+    return true;
+}
 static bool share(uint64_t at, const void *from, uint64_t len, boolean_t copy) {
     vm_address_t a = at; vm_prot_t now, most;
     kern_return_t e = vm_remap(ME, &a, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, ME, (vm_address_t)from, copy, &now, &most, VM_INHERIT_NONE);
     if (!e) return true;
-    /* Some things cannot be replaced in one step. */
+    /* Some things cannot be replaced in one step. Never where code is: that would only take its rights away, for good. */
+    if (any_code(at, len)) { k_say("mapping %#llx+%#llx again: %d, code is there: left as it is", (unsigned long long)at, (unsigned long long)len, e); return false; }
     kern_return_t f = vm_deallocate(ME, at, len);
     a = at;
     kern_return_t g = vm_remap(ME, &a, len, 0, VM_FLAGS_FIXED, ME, (vm_address_t)from, copy, &now, &most, VM_INHERIT_NONE);
@@ -262,7 +305,8 @@ static void probe(void) {
     if (!r[11]) vm_deallocate(ME, a, N);
     k_say("memory rules: %d %d %d(%d) %d %d %d %d %d %d %d %d %d", r[0], r[1], r[2], first, r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
 }
-bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) { return share(at, packs[pack] + off, len, FALSE); }
+bool k_port_old_placing(void) { return false; }
+bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) { return same_code(at, packs[pack] + off, len) || share(at, packs[pack] + off, len, FALSE); }
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len) { memcpy(to, packs[pack] + off, len); }
 
 int64_t k_port_shm_new(uint64_t size) {
