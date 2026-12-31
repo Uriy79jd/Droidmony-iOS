@@ -45,6 +45,9 @@ static void make_folders(char *path) {       /* mkdir -p of the folder path is i
     for (char *p = path + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(path, 0755); *p = '/'; }
 }
 
+/* exit() leaves no signal behind either: it is written down as a stage, so that the next start can tell it from iOS ending the app. */
+static void exited(void) { early_stage("exit() was called (an orderly end of the process, not a crash)"); }
+
 void early_begin(void) {
     began_ns = now_ns();
     /* LiveContainer points HOME (and CFFIXED_USER_HOME) at the guest's own container before it calls main(). */
@@ -89,6 +92,7 @@ void early_begin(void) {
     sigemptyset(&a.sa_mask);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT, SIGSYS };
     for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &a, NULL);
+    atexit(exited);
     early_stage("main entered");
 }
 

@@ -46,7 +46,21 @@ Findings in LiveContainer's source:
 
 Chosen path (most reliable, automatic): **Droidmony signs its own packs in-process, exactly as LiveContainer does**: read `LCCertificateData`
 and `LCCertificatePassword` from LiveContainer's app-group defaults, `SecPKCS12Import` the identity, sign each `packN.dylib` with the same
-SecCodeSigner calls (copy, sign, rename), then `dlopen`. (Since build 8 the packs stay beside the system's data, `Library/Application Support/Droidmony/system/packN.dylib`, signed there, because LiveContainer replaces the whole app folder on an update; only if they do not load there are they moved into the bundle as below.) Build 7 wrote the packs into the app's own bundle, `Droidmony.app/Frameworks/packN.framework/packN`,
+SecCodeSigner calls (copy, sign, rename), then `dlopen`.
+
+Where the packs live (build 9): the packs are kept beside the system's data, `Library/Application Support/Droidmony/system/packN.dylib`,
+because LiveContainer replaces the whole app folder when an update is installed over it (`LCAppListOperations.swift`: `removeItem(outputFolder)`).
+But they do not load from there: on the iPhone 16 (iOS 27.3, LC 3.8.18, build 8) every pack beside the data failed with "code signature
+invalid in <UUID> ... (errno=1)", also after signing again (copy + sign + rename, a new inode, so not a cached verdict of the kernel; the UUID
+in the message is only the Mach-O's LC_UUID). The same packs, moved into `Droidmony.app/Frameworks/packN.framework/packN` and signed there the
+same way, loaded and HarmonyOS booted. Why the place matters was not found (same container, same certificate, same signer; LiveContainer's
+own dyld hooks are not path-dependent). So each start (`droidmony_ready_programs`) makes sure every pack has a clone in Frameworks
+(`copyfile(COPYFILE_CLONE)`: APFS shares the blocks, so it costs only the new signature), signed there; a `source` file beside it holds the
+size and mtime of the pack beside the data, and a missing or stale copy is made again. After an app update that takes about a minute, with no
+download. The kernel (`kernel/port_apple.c`) takes `HARBOR_FRAMEWORKS` first. Under JIT the packs beside the data are loaded unsigned.
+Build 8 moved its packs into Frameworks only: build 9 clones them back beside the data when it finds them there (not after an update, which
+removed them), and it also takes `packN.framework` folders or `packN.dylib` files put by hand (Files app) into the system folder or the app's
+`Documents`. Build 7 wrote the packs into the app's own bundle, `Droidmony.app/Frameworks/packN.framework/packN`,
 the place guest frameworks normally load from. Fallbacks, in order, shown by the install screen with the reason:
 
 1. In-process signing fails (no certificate: LiveContainer set up without JIT-less mode, a .p12 SecPKCS12Import cannot read): "Open
@@ -186,3 +200,26 @@ cannot be rebuilt from what is left, because the install deletes each program on
 Still left plain (not runnable, three of 8220): `assembled_advanced_ets_abc.an` and `etsstdlib_bootabc.an` ("data below code": ARK
 ahead-of-time files whose writable part starts inside the last 4 KiB of code) and `libqoe_wifi.so` ("IndexError: out of range"). Not looked
 at further: none of them is needed to boot.
+
+## The first boot on the iPhone (build 8, 2026-12-31) and what the report keeps since build 9
+
+Build 8 installed HarmonyOS (552 s) and booted it on the iPhone 16: toybox, init, ~140 programs, bootevents param_watcher, samgr, hdf_devmgr,
+appspawn, huksService, netmanager, avsessionservice, concurrentTaskService, renderservice, useriam, composer_host within 8.8 s. Then the log
+stops mid-boot with no crash caught by any handler and the run's state still "running": iOS ended the process from outside (SIGKILL: memory
+limit, watchdog, code signing, a guarded resource, closed from the app switcher). The next start did not boot because the app then showed
+"Harbor stopped unexpectedly" and waited for "Start again". The missing libraries (libwms, libhdi_audio_primary/pnp_server,
+libthermal_daemon_driver), sh's SIGSEGV at sh+0x30784 and SELinux's "Unknown class parameter_service" were the same on the Linux machine that
+reached 19/19; pin_auth_host's exit 253 was not: layout.cc had not taken the bare hdf_devhost services out of resource_schedule_service.cfg as
+layout.py does (hdf_devhost without arguments ends at once with HDF_ERR_INVALID_PARAM, -3).
+
+Since build 9:
+- the run before ending while HarmonyOS ran no longer stops the next start (only three such ends in a row, or one before the screen came up,
+  do); "Report of the last run" stays on the start screen;
+- every second the log file keeps a sign of life (memory used and still allowed, programs, threads of iOS); the report's "How the run before
+  ended" shows the last 20 with a verdict (memory limit when less than 400 MB was left) and the run's last 40 log lines; below 1.2 GB left the
+  log gets the list of programs with their memory; iOS's memory-pressure notices are logged;
+- `app/metrics.m`: MetricKit's records of ends of the process (exception type, signal, termination reason, e.g. "Namespace CODESIGNING" or
+  jetsam counts) go to `ios-diagnostics.txt` and the report ("What iOS recorded");
+- exit() is written down as a stage;
+- the full report leaves out repeats (same line again, hilog's "Can't connect to server", jemalloc notes, the SELinux class message) and,
+  when still over 1 MB, the middle of the log instead of its end.

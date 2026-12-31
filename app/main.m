@@ -16,7 +16,9 @@ void radio_ready(void (*say)(NSString *));          /* radio.m */
 void sound_ready(void (*say)(NSString *));          /* sound.m */
 void air_ready(void);                                /* air.m */
 void movie_ready(void (*say)(NSString *));          /* movie.m */
+void metrics_ready(NSString *file, void (*say)(NSString *));     /* metrics.m: what iOS itself recorded about ends of earlier runs (MetricKit) */
 #include <mach/mach.h>
+#include <dispatch/dispatch.h>
 #include <os/lock.h>
 #include <os/proc.h>
 #include <fcntl.h>
@@ -37,16 +39,23 @@ void movie_ready(void (*say)(NSString *));          /* movie.m */
 #endif
 
 /* ---- the log: a ring in a mapped file, so that it is still there when the app has crashed ---- */
-enum { RING = 6 << 20, NOTES = 256 << 10, KEPT = 48 << 10 };
+enum { RING = 6 << 20, NOTES = 256 << 10, KEPT = 48 << 10, BEATS = 40 };
+/* Every second, how the run stands: when iOS ends the app from outside (its memory limit, a watchdog, code signing: SIGKILL, which no handler
+ * sees), the last of these say how it stood just before; the next start shows them. */
+typedef struct { float t; uint32_t used, allowed, programs, threads, writable; } beat;     /* seconds since the run began; MB; MB; ...; MB */
 typedef struct {
-    char mark[8];                           /* "harbor2" */
+    char mark[8];                           /* "harbor3" */
     _Atomic uint64_t written;
     _Atomic int state;                      /* 0 not started, 1 running, 2 in the background, 3 ended as it should */
+    _Atomic uint32_t beat_n; beat beats[BEATS];
+    uint32_t least_allowed, most_used;      /* MB, over the whole run */
+    double began_at, beat_at, booted_at;    /* CFAbsoluteTime: the run began, the last beat, HarmonyOS was started (0: not) */
     char notes[NOTES];                      /* how things stood last, written every second */
     _Atomic uint32_t kept_n; char kept[KEPT];       /* what Harbor itself and the graphics said, from the start on: the ring has long lost it */
     char text[RING];
 } record;
 static record *now;
+static record *before;                      /* the run before this one */
 static os_unfair_lock log_lock = OS_UNFAIR_LOCK_INIT;
 static CFAbsoluteTime began;
 
@@ -97,8 +106,8 @@ static record *map(NSString *path, bool make) {
     if (fd < 0 || (make && ftruncate(fd, sizeof(record))) || fstat(fd, &s) || s.st_size != sizeof(record)) { if (fd >= 0) close(fd); return NULL; }
     record *r = mmap(NULL, sizeof *r, make ? PROT_READ | PROT_WRITE : PROT_READ, make ? MAP_SHARED : MAP_PRIVATE, fd, 0);
     close(fd);
-    if (r == MAP_FAILED || (!make && memcmp(r->mark, "harbor2", 8))) return NULL;
-    if (make) memcpy(r->mark, "harbor2", 8);
+    if (r == MAP_FAILED || (!make && memcmp(r->mark, "harbor3", 8))) return NULL;
+    if (make) memcpy(r->mark, "harbor3", 8);
     return r;
 }
 
@@ -114,6 +123,94 @@ static NSString *text_of(const record *r) {
     return [[NSString alloc] initWithData:d encoding:NSASCIIStringEncoding] ?: @"";
 }
 static NSString *notes_of(const record *r) { return [[NSString alloc] initWithBytes:r->notes length:strnlen(r->notes, NOTES) encoding:NSISOLatin1StringEncoding] ?: @""; }
+
+
+/* ---- signs of life, every second (record.beats) ---- */
+static uint32_t mb(uint64_t b) { return (uint32_t)(b >> 20); }
+static void heartbeat(void) {
+    static unsigned n; static uint32_t writable, told = UINT32_MAX; static bool well;
+    task_vm_info_data_t v; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+    uint64_t used = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &c) ? 0 : v.phys_footprint;
+    size_t allowed = os_proc_available_memory();
+    thread_act_array_t list = NULL; mach_msg_type_number_t threads = 0;
+    if (task_threads(mach_task_self(), &list, &threads) == KERN_SUCCESS && list) {
+        for (mach_msg_type_number_t i = 0; i < threads; i++) mach_port_deallocate(mach_task_self(), list[i]);
+        vm_deallocate(mach_task_self(), (vm_address_t)list, threads * sizeof *list);
+    }
+    bool booted = now->booted_at > 0;
+    if (booted && n++ % 5 == 0) { uint64_t m[4]; harbor_memory(m); writable = mb(m[3]); }
+    CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+    beat b = { (float)(t - now->began_at), mb(used), mb(allowed), booted ? (uint32_t)harbor_running() : 0, threads, writable };
+    now->beats[now->beat_n % BEATS] = b; now->beat_n++;
+    if (!now->least_allowed || b.allowed < now->least_allowed) now->least_allowed = b.allowed;
+    if (b.used > now->most_used) now->most_used = b.used;
+    now->beat_at = t;
+    if (booted && !well && t - now->booted_at > 300) { well = true; [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"endedUnexpectedly"]; }
+    /* memory running short: who has it, written down while that is still possible (iOS ends the app at its limit without a word) */
+    if (booted && b.allowed < 1200 && b.allowed + 250 < told) {
+        told = b.allowed;
+        static char who[24 << 10]; harbor_list(who, sizeof who);
+        say([NSString stringWithFormat:@"harbor: memory running short: %u MB used, %u MB still allowed, %u programs, %u threads; the programs (number, parent, threads, MB, name):\n%s", b.used, b.allowed, b.programs, b.threads, who]);
+    }
+}
+static const char *const run_states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
+static NSString *last_lines(NSString *t, NSUInteger k) {
+    NSArray *lines = [t componentsSeparatedByString:@"\n"];
+    NSMutableString *s = [NSMutableString new];
+    for (NSUInteger i = lines.count > k ? lines.count - k : 0; i < lines.count; i++) { NSString *l = lines[i]; [s appendFormat:@"%@\n", l.length > 400 ? [l substringToIndex:400] : l]; }
+    return s;
+}
+/* How a run ended, from its last signs of life: for the run before, whose end no handler saw when iOS ended it from outside. */
+static NSString *ending(const record *r) {
+    uint32_t n = MIN(r->beat_n, (uint32_t)BEATS);
+    NSMutableString *s = [NSMutableString stringWithFormat:@"State at its end: %s\n", r->state >= 0 && r->state < 4 ? run_states[r->state] : "?"];
+    if (!n) { [s appendString:@"(it left no signs of life)\n"]; return s; }
+    const beat *last = &r->beats[(r->beat_n - 1) % BEATS];
+    [s appendFormat:@"Last sign of life %.0f s after it began%@: %u MB used, %u MB still allowed (over the run: least allowed %u MB, most used %u MB), %u programs, %u threads of iOS, %u MB of programs' memory writable\n",
+        last->t, r->booted_at > 0 ? [NSString stringWithFormat:@", %.1f s after HarmonyOS was started", r->beat_at - r->booted_at] : @", before HarmonyOS was started", last->used, last->allowed, r->least_allowed, r->most_used, last->programs, last->threads, last->writable];
+    bool caught = strstr(early_before(), "How it ended") != NULL;
+    if (r->state == 3) [s appendString:@"Why: it ended as it should.\n"];
+    else if (r->state == 2) [s appendString:@"Why: it was in the background, where iOS ends apps whenever it wants the memory (not a fault).\n"];
+    else if (caught) [s appendString:@"Why: a crash was caught (\"How it ended\" above).\n"];
+    else if (last->allowed < 400 || r->least_allowed < 400)
+        [s appendFormat:@"Why: most likely iOS's memory limit for the app (jetsam): only %u MB were still allowed at the end. No handler sees that (SIGKILL).\n", MIN(last->allowed, r->least_allowed)];
+    else [s appendFormat:@"Why: memory was not short (%u MB still allowed), and no crash was caught: iOS ended it from outside without a signal a program can see (SIGKILL): a watchdog, code signing (\"invalid page\"), a guarded resource, too many threads, or it was closed from the app switcher. iOS's own record of it is under \"What iOS recorded\" once iOS hands it over (usually at the next start, sometimes a day later).\n", last->allowed];
+    [s appendString:@"Each second before the end (s after it began: MB used / MB allowed, programs, threads):\n"];
+    for (uint32_t i = r->beat_n - MIN(n, 20u); i < r->beat_n; i++) { const beat *b = &r->beats[i % BEATS]; [s appendFormat:@"  %.0f: %u / %u, %u, %u\n", b->t, b->used, b->allowed, b->programs, b->threads]; }
+    return s;
+}
+static NSString *ios_record(void) {
+    NSString *t = [NSString stringWithContentsOfFile:in_folder(@"ios-diagnostics.txt") encoding:NSUTF8StringEncoding error:nil];
+    if (!t.length) return @"(nothing yet: iOS hands its records over at a later start, sometimes a day later)\n";
+    return t.length > 12000 ? [@"...\n" stringByAppendingString:[t substringFromIndex:t.length - 12000]] : t;
+}
+/* The full log without what only repeats: the same line again and again, hilog's "Can't connect to server" (no hilogd yet), jemalloc's note
+ * at each start of a program, SELinux's "Unknown class parameter_service" inside init's lines. */
+static NSString *tidy(NSString *t) {
+    NSMutableString *o = [NSMutableString stringWithCapacity:t.length];
+    __block NSString *prev = nil; __block NSUInteger same = 0, hilog = 0, jemalloc = 0, selinux = 0;
+    NSString *const sel = @"[pid=1][SELINUX][ERROR] Unknown class parameter_service";
+    [t enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+        NSString *l = line;
+        if ([l containsString:sel]) { NSUInteger was = l.length; l = [l stringByReplacingOccurrencesOfString:sel withString:@""]; selinux += (was - l.length) / sel.length; }
+        if ([l containsString:@"Can't connect to server. Errno"] && ++hilog > 5) return;
+        if ([l hasPrefix:@"<jemalloc>:"] && ++jemalloc > 4) return;
+        if (prev && [l isEqualToString:prev]) { same++; return; }
+        if (same) [o appendFormat:@"   (the line above %lu more times)\n", (unsigned long)same], same = 0;
+        [o appendString:l], [o appendString:@"\n"];
+        prev = l;
+    }];
+    if (same) [o appendFormat:@"   (the line above %lu more times)\n", (unsigned long)same];
+    if (hilog > 5 || jemalloc > 4 || selinux)
+        [o appendFormat:@"[left out above: %lu \"Can't connect to server\" lines (hilog before hilogd runs), %lu jemalloc notes, %lu \"Unknown class parameter_service\" (SELinux, harmless)]\n", (unsigned long)(hilog > 5 ? hilog - 5 : 0), (unsigned long)(jemalloc > 4 ? jemalloc - 4 : 0), (unsigned long)selinux];
+    return o;
+}
+/* Too long for a report: the beginning and the end stay, the middle goes (the end says how the run ended). */
+static NSString *middle_cut(NSString *t, NSUInteger room) {
+    if (t.length <= room) return t;
+    NSUInteger head = room / 5, tail = room - head;
+    return [NSString stringWithFormat:@"%@\n[... %lu KB of the log left out here ...]\n%@", [t substringToIndex:head], (unsigned long)((t.length - head - tail) >> 10), [t substringFromIndex:t.length - tail]];
+}
 
 static _Atomic uint64_t pictures; static CFAbsoluteTime last_picture;
 static char busy[24][400]; static int busy_at;
@@ -178,15 +275,23 @@ static NSString *capped(NSString *s) { return s.length > REPORT_MOST ? [[s subst
 static NSString *report(const record *r, bool all) {
     if (!r) r = now;
     NSString *t = text_of(r);
-    static const char *const states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
+    const char *const *states = run_states;
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
     NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
     NSMutableString *s = [NSMutableString stringWithFormat:@"Harbor for iPhone report (Droidmony: HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), screen_line(), droidmony_install_status(), r == now ? @"This run" : @"The run before",
                           r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress(lines), gpu_status(kept), notes_of(r)];
     [s appendFormat:@"\nThis run's first steps\n%s", early_stages()];
     if (*early_before()) [s appendFormat:@"\nHow the run before began and ended\n%s", early_before()];
+    const record *prev = r == now ? before : r;
+    if (prev) [s appendFormat:@"\nHow the run before ended\n%@Its last log lines:\n%@", ending(prev), last_lines(text_of(prev), 40)];
+    [s appendFormat:@"\nWhat iOS recorded about earlier ends of the app (MetricKit, for LiveContainer's process: also LiveContainer's own)\n%@", ios_record()];
     [s appendFormat:@"\nPrograms of the firmware that could not be rewrapped for iOS\n%@", convert_report()];
-    if (all) { [s appendFormat:@"\nLog\n%@", t]; return capped(s); }
+    if (all) {
+        NSString *log = tidy(t);
+        NSUInteger room = REPORT_MOST > s.length + 4000 ? REPORT_MOST - s.length - 4000 : 100000;
+        [s appendFormat:@"\nLog\n%@", middle_cut(log, room)];
+        return capped(s);
+    }
     /* The short one: what stands out, and the end. */
     NSMutableArray *out = [NSMutableArray new];
     for (NSString *l in lines)
@@ -195,7 +300,8 @@ static NSString *report(const record *r, bool all) {
     if (out.count > 300) [out removeObjectsInRange:NSMakeRange(100, out.count - 300)];
     [s appendFormat:@"\nWhat Harbor said\n%@\n", kept];
     [s appendFormat:@"\nWhat stands out\n%@\n", [out componentsJoinedByString:@"\n"]];
-    NSArray *end = lines.count > 250 ? [lines subarrayWithRange:NSMakeRange(lines.count - 250, 250)] : lines;
+    NSArray *tidied = [tidy(t) componentsSeparatedByString:@"\n"];
+    NSArray *end = tidied.count > 250 ? [tidied subarrayWithRange:NSMakeRange(tidied.count - 250, 250)] : tidied;
     [s appendString:@"\nThe end of the log\n"];
     for (NSString *l in end) [s appendFormat:@"%@\n", l.length > 300 ? [l substringToIndex:300] : l];
     /* init's and the runtime's own lines, the last ones (tail) */
@@ -304,7 +410,6 @@ static NSString *region(void) {
 }
 
 /* ---- settings ---- */
-static record *before;                      /* the run before this one */
 static NSString *const ERASE = @"erase", *const SHOW_LOG = @"log";
 
 static void copy_from(UIViewController *c, NSString *text) {
@@ -368,7 +473,7 @@ DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
 /* ---- the one view controller ---- */
 DROIDMONY_CLASS(Main) @interface Main : UIViewController
 @end
-@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing; UIButton *gear, *copyButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
+@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing; UIButton *gear, *copyButton, *lastButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return !(bar_top || bar_bottom); }
 /* Full screen: HarmonyOS' swipes from the edges come first (iOS' need a second swipe). With bars: iOS' own, at once, in the bars. */
@@ -409,6 +514,15 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     copyButton.accessibilityLabel = @"Copy Report";
     [copyButton addTarget:self action:@selector(copyNow) forControlEvents:UIControlEventTouchUpInside];
     [v addSubview:copyButton];
+    /* After a run that ended unexpectedly: HarmonyOS starts again at once, and its report stays one tap away until HarmonyOS draws. */
+    UIButtonConfiguration *lc = UIButtonConfiguration.grayButtonConfiguration;
+    lc.title = @"Report of the last run", lc.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"], lc.imagePadding = 6, lc.buttonSize = UIButtonConfigurationSizeSmall;
+    lc.baseForegroundColor = UIColor.whiteColor;
+    lastButton = [UIButton buttonWithConfiguration:lc primaryAction:nil];
+    lastButton.accessibilityLabel = @"Copy the report of the last run";
+    [lastButton addTarget:self action:@selector(copyBefore) forControlEvents:UIControlEventTouchUpInside];
+    lastButton.hidden = YES;
+    [v addSubview:lastButton];
     /* Installing HarmonyOS (the first start after the app is installed): what it does and how far it is. */
     installing = [UILabel new];
     installing.textColor = [UIColor colorWithWhite:0.92 alpha:1], installing.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
@@ -419,7 +533,20 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     three.numberOfTouchesRequired = 3, three.minimumPressDuration = 0.8;
     [v addGestureRecognizer:three];
     early_stage("first view made");
-    if ((before && before->state == 1) || early_before_failed()) [self showCrash]; else [self start];
+    /* The run before ended while HarmonyOS ran (iOS ended it from outside, or a crash): start again anyway, as after any other end, with its
+     * report one tap away; only after three such ends in a row, or when it ended before its screen came up, Harbor waits to be asked. */
+    bool died = before && before->state == 1;
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    NSInteger ends = died ? [u integerForKey:@"endedUnexpectedly"] + 1 : 0;
+    [u setInteger:ends forKey:@"endedUnexpectedly"];
+    if (early_before_failed() || ends >= 3) [self showCrash];
+    else {
+        if (died) {
+            lastButton.hidden = NO;
+            say([NSString stringWithFormat:@"harbor: the run before ended unexpectedly while HarmonyOS was running (%ld in a row; see \"How the run before ended\" in the report): starting again", (long)ends]);
+        }
+        [self start];
+    }
 }
 - (void)viewDidLayoutSubviews {
     CGRect b = self.view.bounds; UIEdgeInsets s = self.view.safeAreaInsets;
@@ -436,8 +563,11 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     [copyButton sizeToFit];
     copyButton.center = CGPointMake(CGRectGetMidX(b), b.size.height - s.bottom - 30);
     installing.frame = CGRectMake(16, b.size.height - s.bottom - 210, b.size.width - 32, 150);
+    [lastButton sizeToFit];
+    lastButton.center = CGPointMake(CGRectGetMidX(b), copyButton.center.y - 48);
     [self.view bringSubviewToFront:installing];
     [self.view bringSubviewToFront:copyButton];
+    [self.view bringSubviewToFront:lastButton];
     crash.frame = b;
 }
 - (void)settings {
@@ -475,7 +605,7 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     [self presentViewController:m animated:YES completion:nil];
 }
 - (void)showCrash {
-    NSString *why = early_before_failed() ? @"The last start of Harbor ended before its screen came up. Copy the report and paste it into the chat, so that it can be fixed."
+    NSString *why = !early_before_failed() && [NSUserDefaults.standardUserDefaults integerForKey:@"endedUnexpectedly"] >= 3 ? @"Harbor ended unexpectedly three times in a row while HarmonyOS was starting. Copy the report and paste it into the chat, so that it can be fixed; then you can start it again." : early_before_failed() ? @"The last start of Harbor ended before its screen came up. Copy the report and paste it into the chat, so that it can be fixed."
                                           : @"The last run did not end as it should. Copy the report and paste it into the chat, so that it can be fixed.";
     [self tell:@"Harbor stopped unexpectedly" text:why
        buttons:@[ [self button:@"Copy report" action:@selector(copyBefore) main:YES], [self button:@"Share full report" action:@selector(shareBefore:) main:NO], [self button:@"Start again" action:@selector(startAgain) main:NO] ]];
@@ -503,7 +633,7 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 - (void)copyNow { if (now->state) note(); copy_from(self, report(now, false)); }
 - (void)copyBefore { copy_from(self, report(before ?: now, false)); }
 - (void)shareBefore:(UIView *)b { share_from(self, b, report(before ?: now, true)); }
-- (void)startAgain { [crash removeFromSuperview]; crash = nil; [self start]; }
+- (void)startAgain { [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"endedUnexpectedly"]; [crash removeFromSuperview]; crash = nil; [self start]; }
 
 - (void)start {
     link = [CADisplayLink displayLinkWithTarget:self selector:@selector(frame)];
@@ -513,7 +643,7 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     dispatch_source_set_event_handler(sampler, ^{ if (CFAbsoluteTimeGetCurrent() - last_picture < 0.1) harbor_sample(); });
     dispatch_resume(sampler);
     timer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(second) userInfo:nil repeats:YES];
-    now->state = 1, began = CFAbsoluteTimeGetCurrent();
+    now->state = 1;
     early_stage("starting");
     if (!screen_fixed) {
         screen_w = native_w, screen_h = native_h, bar_top = bar_bottom = 0;
@@ -589,10 +719,18 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
             say([@"harbor: install: " stringByAppendingString:droidmony_install_status()]);
         } else droidmony_set_install_state(@"installed before");
         NSString *problem = nil;
-        NSString *programs = droidmony_ready_programs(^(NSString *s) { say(s); }, &problem);
+        __block bool told = false;
+        NSString *programs = droidmony_ready_programs(^(NSString *s) {
+            say(s);
+            /* after an update of the app its copies of the programs are made and signed again (about a minute): on the screen too */
+            told = true;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self->splash progress:@"Getting HarmonyOS' programs ready" share:-1 detail:[s stringByAppendingString:@"\nAfter an update of Harbor this takes about a minute, once."]]; });
+        }, &problem);
+        if (told) dispatch_async(dispatch_get_main_queue(), ^{ [self->splash progressDone]; });
         if (!programs) { [self cannot:@"load HarmonyOS' programs" why:(problem ?: @"?").UTF8String]; return; }
         setenv("HARBOR_FRAMEWORKS", programs.fileSystemRepresentation, 1);      /* kernel/port_apple.c: the packs, when not beside the data */
         if (!harbor_init(system.fileSystemRepresentation, root.fileSystemRepresentation, output, NULL, why, sizeof why)) { [self cannot:@"start" why:why]; return; }
+        now->booted_at = CFAbsoluteTimeGetCurrent();
         film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
         /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -621,7 +759,7 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     [screen look];
     if (!splash || !splash.over || !screen.alive) return;
     UIView *over = splash; splash = nil;
-    [UIView animateWithDuration:0.5 animations:^{ over.alpha = self->gear.alpha = self->copyButton.alpha = 0; } completion:^(BOOL done) { [over removeFromSuperview]; self->gear.hidden = YES; self->copyButton.hidden = YES; }];
+    [UIView animateWithDuration:0.5 animations:^{ over.alpha = self->gear.alpha = self->copyButton.alpha = self->lastButton.alpha = 0; } completion:^(BOOL done) { [over removeFromSuperview]; self->gear.hidden = YES; self->copyButton.hidden = YES; self->lastButton.hidden = YES; }];
 }
 - (void)second {
     static int seconds;
@@ -682,9 +820,24 @@ DROIDMONY_CLASS(App) @interface App : UIResponder <UIApplicationDelegate>
     if ([m fileExistsAtPath:this]) { [m removeItemAtPath:last error:nil]; [m moveItemAtPath:this toPath:last error:nil]; }
     before = map(last, false), now = map(this, true);
     if (!now) now = calloc(1, sizeof *now);
+    began = now->began_at = CFAbsoluteTimeGetCurrent();
+    static dispatch_source_t beats, pressure;
+    beats = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(beats, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(beats, ^{ heartbeat(); });
+    dispatch_resume(beats);
+    pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_event_handler(pressure, ^{
+        unsigned long level = dispatch_source_get_data(pressure);
+        task_vm_info_data_t v; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+        uint64_t used = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &c) ? 0 : v.phys_footprint;
+        say([NSString stringWithFormat:@"harbor: iOS says memory is %@: %llu MB used, %zu MB still allowed", level & DISPATCH_MEMORYPRESSURE_CRITICAL ? @"critical" : @"getting short", (unsigned long long)used >> 20, os_proc_available_memory() >> 20]);
+    });
+    dispatch_resume(pressure);
     say([@"harbor: " stringByAppendingString:device()]);
     if (*early_before()) say([@"harbor: the run before: " stringByAppendingString:@(early_before())]);
     setenv("HARBOR_VERBOSE", "1", 1);
+    metrics_ready(in_folder(@"ios-diagnostics.txt"), say);
     harbor_crash_hook = early_on_signal;
     /* The device's serial number for HarmonyOS, made once: "DRMY" and twelve characters, as Droidmony does (Identity.serial). */
     NSString *sn = [NSUserDefaults.standardUserDefaults stringForKey:@"serial"];

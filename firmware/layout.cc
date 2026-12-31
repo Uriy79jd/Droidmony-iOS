@@ -102,6 +102,82 @@ static void links_of(const std::string &root, const std::string &rel, std::vecto
     }
 }
 
+// ---- a little JSON: where a value ends, strings and nesting minded ----
+static size_t skip_ws(const std::string &s, size_t i) { while (i < s.size() && isspace((unsigned char)s[i])) i++; return i; }
+static size_t value_end(const std::string &s, size_t i) {      // s[i] starts a value; the index just after it, or npos
+    if (i >= s.size()) return std::string::npos;
+    if (s[i] == '"') { for (i++; i < s.size(); i++) { if (s[i] == '\\') i++; else if (s[i] == '"') return i + 1; } return std::string::npos; }
+    if (s[i] == '{' || s[i] == '[') {
+        int depth = 0;
+        for (; i < s.size(); i++) {
+            char c = s[i];
+            if (c == '"') { size_t e = value_end(s, i); if (e == std::string::npos) return e; i = e - 1; }
+            else if (c == '{' || c == '[') depth++;
+            else if ((c == '}' || c == ']') && --depth == 0) return i + 1;
+        }
+        return std::string::npos;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && !isspace((unsigned char)s[i])) i++;
+    return i;
+}
+// the members of the object or array at s[i]: [start, end) of each value (for an object: of each "key": value pair's value, key in keys)
+static bool members(const std::string &s, size_t i, std::vector<std::pair<size_t, size_t>> &out, std::vector<std::string> *keys) {
+    bool object = s[i] == '{'; i = skip_ws(s, i + 1);
+    while (i < s.size() && s[i] != (object ? '}' : ']')) {
+        std::string key;
+        if (object) {
+            size_t e = value_end(s, i); if (e == std::string::npos || s[i] != '"') return false;
+            key = s.substr(i + 1, e - i - 2); i = skip_ws(s, e);
+            if (i >= s.size() || s[i] != ':') return false;
+            i = skip_ws(s, i + 1);
+        }
+        size_t e = value_end(s, i); if (e == std::string::npos) return false;
+        out.push_back({ i, e }); if (keys) keys->push_back(key);
+        i = skip_ws(s, e);
+        if (i < s.size() && s[i] == ',') i = skip_ws(s, i + 1);
+    }
+    return i < s.size();
+}
+int drop_bare_devhosts(const std::string &path) {
+    std::string s; if (!slurp(path, s) || s.find("hdf_devhost") == std::string::npos) return 0;
+    size_t top = skip_ws(s, 0); if (top >= s.size() || s[top] != '{') return 0;
+    std::vector<std::pair<size_t, size_t>> v; std::vector<std::string> keys;
+    if (!members(s, top, v, &keys)) return 0;
+    size_t list = std::string::npos;
+    for (size_t k = 0; k < keys.size(); k++) if (keys[k] == "services" && s[v[k].first] == '[') list = v[k].first;
+    if (list == std::string::npos) return 0;
+    std::vector<std::pair<size_t, size_t>> services;
+    if (!members(s, list, services, nullptr)) return 0;
+    std::vector<std::pair<size_t, size_t>> gone;
+    for (auto &x : services) {
+        if (s[x.first] != '{') continue;
+        std::vector<std::pair<size_t, size_t>> f; std::vector<std::string> fk;
+        if (!members(s, x.first, f, &fk)) continue;
+        for (size_t k = 0; k < fk.size(); k++) {
+            if (fk[k] != "path" || s[f[k].first] != '[') continue;
+            std::vector<std::pair<size_t, size_t>> parts;
+            if (!members(s, f[k].first, parts, nullptr) || parts.size() != 1) continue;
+            std::string one = s.substr(parts[0].first, parts[0].second - parts[0].first);
+            if (one.size() > 13 && one.compare(one.size() - 13, 13, "/hdf_devhost\"") == 0) gone.push_back(x);
+        }
+    }
+    if (gone.empty()) return 0;
+    // keep the others, joined by commas, in the list's place
+    std::string kept;
+    for (auto &x : services) {
+        bool out = false; for (auto &g : gone) out |= g.first == x.first;
+        if (out) continue;
+        if (!kept.empty()) kept += ",\n";
+        kept += s.substr(x.first, x.second - x.first);
+    }
+    size_t list_end = value_end(s, list);
+    std::string t = s.substr(0, list) + "[\n" + kept + (kept.empty() ? "" : "\n") + "]" + s.substr(list_end);
+    // as long as it was, with spaces at the end: a converted system knows each file's size from its index (also for a tree laid out before)
+    if (t.size() < s.size()) { if (!t.empty() && t.back() == '\n') t.pop_back(); t.append(s.size() - t.size() - 1, ' '); t += '\n'; }
+    if (!spill(path + ".new", t, 0644) || rename((path + ".new").c_str(), path.c_str())) return 0;
+    return (int)gone.size();
+}
+
 bool apply(const std::string &root, const std::string &overlay, const std::string &ours, std::string &notes, std::string &why) {
     std::vector<std::string> note;
     std::string empty;
@@ -151,8 +227,7 @@ bool apply(const std::string &root, const std::string &overlay, const std::strin
             note.push_back("sound: pipes left out " + g);
         }
     }
-    std::string rs; if (slurp(root + "/system/etc/init/resource_schedule_service.cfg", rs) && rs.find("hdf_devhost") != std::string::npos)
-        note.push_back("resource_schedule_service.cfg names hdf_devhost: not changed on the phone (layout.py takes that service out)");
+    if (int k = drop_bare_devhosts(root + "/system/etc/init/resource_schedule_service.cfg")) note.push_back("resource_schedule_service.cfg: " + std::to_string(k) + " bare hdf_devhost services taken out");
     // our own libraries, in place of the firmware's file or link
     std::vector<std::string> mine;
     std::function<void(const std::string &)> walk = [&](const std::string &rel) {
