@@ -27,8 +27,14 @@ static const char *packs[64];
 static inline uint64_t *slots(void) { uint64_t v; __asm__("mrs %0, tpidrro_el0" : "=r"(v)); return (uint64_t *)(v & ~7ull); }
 k_thread *k_self(void) { return (k_thread *)slots()[THREAD]; }
 
-const bool k_port_new_code = TARGET_OS_OSX;       /* a Mac lets a program that is signed without further rules do it */
+const bool k_port_new_code_always = TARGET_OS_OSX;       /* a Mac lets a program that is signed without further rules do it */
+bool k_port_new_code = TARGET_OS_OSX;
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 bool k_port_init(void) {
+    /* an iPhone lets a debugged app make pages executable (JIT: StikDebug, SideStore); CS_OPS_STATUS, CS_DEBUGGED */
+    uint32_t cs = 0;
+    if (!k_port_new_code && !csops(getpid(), 0, &cs, sizeof cs) && (cs & 0x10000000)) k_port_new_code = true;
+    if (getenv("HARBOR_NO_JIT")) k_port_new_code = false;
     /* Converted code reads four slots of a thread's keys directly (pthread keys 507 to 510, in the thread's TSD that tpidrro_el0 points at).
      * They belong to the process, not to the program: under LiveContainer, where this program is a dylib in LiveContainer's process, they
      * are the same slots, as long as nobody else in the process took them first. Make keys until those are ours, and give the others back. */

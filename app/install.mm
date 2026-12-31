@@ -22,6 +22,7 @@
 #include "install.h"
 #include "../install/installer.h"
 #include "../firmware/layout.h"
+#include "../convert/native/hmos.h"
 
 // How the install stands, for the screen and the report: written by the install's threads, read by the main one, so behind a lock.
 static os_unfair_lock state_lock = OS_UNFAIR_LOCK_INIT;
@@ -416,6 +417,16 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
     adopt_packs();
     int n = count(data_pack);
     if (!n) { *why = @"HarmonyOS' programs are missing. Delete Harbor's data in LiveContainer, or reinstall it, to install HarmonyOS again."; return nil; }
+    /* programs an older converter left as plain files (build 11: libqoe_wifi.so and two .an files), converted now from those files into one
+     * more pack beside the data; it is signed below like the others, which stay as they are. Once for each version of the converter. */
+    {
+        std::string said, w; CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        bool ok = false;
+        try { ok = hmos_repack_skipped(droidmony_system_folder().fileSystemRepresentation, false, false, said, w); } catch (const std::exception &e) { w = e.what(); }
+        if (!ok) say([NSString stringWithFormat:@"harbor: the programs left as plain files could not be converted now: %s; HarmonyOS starts without them", w.c_str()]);
+        else if (!said.empty()) say([NSString stringWithFormat:@"harbor: %s, in %.1f s", said.c_str(), CFAbsoluteTimeGetCurrent() - t]);
+        n = count(data_pack);
+    }
     /* a tree laid out by build 8 or older still has resource_schedule_service.cfg's bare hdf_devhost services (pin_auth_host ended with 253) */
     if (int k = layout::drop_bare_devhosts([droidmony_system_folder() stringByAppendingPathComponent:@"files/system/etc/init/resource_schedule_service.cfg"].UTF8String))
         say([NSString stringWithFormat:@"harbor: resource_schedule_service.cfg: %d bare hdf_devhost services taken out (pin_auth_host)", k]);

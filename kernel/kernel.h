@@ -382,8 +382,12 @@ void k_port_full(k_thread *t);              /* leave with every register from t-
 bool k_files_whole(char *why, size_t room);
 bool k_port_packs(const char *dir);
 uint64_t k_port_top(void);
-extern const bool k_port_new_code;         /* may programs make machine code while they run? not on iOS; the test machine is faster with it */
-extern const bool k_port_new_code;         /* may programs make machine code while they run? Not on iOS; elsewhere it makes trying things faster */
+/* May programs make machine code while they run (JIT)? Not on iOS, unless the app is debugged (CS_DEBUGGED); on Linux yes, unless
+ * HARBOR_NO_JIT is set (to test what the iPhone does). Without it, memory asked for to run code that is not a program's code in a signed
+ * pack is refused (mem.c): on iOS running such a page ends the whole app ("CODESIGNING, invalid page"). Set by k_port_init. */
+extern bool k_port_new_code;
+extern const bool k_port_new_code_always;  /* a Mac or Linux: the stock graphics driver may write machine code (llvmpipe) */
+void k_refused(const char *what);          /* harbor.c: memory to run code refused; said once for each what, listed for the report */
 void *k_port_reserve(uint64_t at, uint64_t len);     /* exactly there if at is not 0; NULL if something is there. No access yet */
 void k_port_addresses(void);
 const char *k_port_describe(uint64_t at);

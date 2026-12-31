@@ -80,6 +80,9 @@ struct Image {
     struct Ph { uint32_t type, flags; uint64_t off, vaddr, paddr, filesz, memsz, align; };
     std::vector<Ph> ph;
     uint64_t code_end, d0, d1, d1_file, lead;
+    bool code_above = false;                    // a part of the code lies above the data (ArkCompiler's .an files: "data below code" before)
+    bool open_end = false;                      // ... beginning right where the data ends: d1 is then that code, not "just past the data"
+    std::vector<std::pair<uint64_t, uint64_t>> sections;  // every section with an address: (address, size)
     Mem old, mem;
     std::vector<std::pair<uint64_t, uint64_t>> text;
     std::map<int64_t, uint64_t> dyn;
@@ -118,10 +121,21 @@ struct Image {
         else { d0 = UINT64_MAX; for (auto &p : data) d0 = std::min(d0, p.vaddr); d0 &= ~4095ull; }
         d1 = d0; d1_file = d0;
         if (!data.empty()) { d1 = 0; d1_file = 0; for (auto &p : data) { d1 = std::max(d1, p.vaddr + p.memsz); d1_file = std::max(d1_file, p.vaddr + p.filesz); } }
-        need(d0 >= up(code_end, 4096), "data below code");
+        if (d0 < up(code_end, 4096)) {
+            /* Data below (some of the) code: allowed when no code shares a 4 KiB page with the data, so that every address and page of the data
+             * still names nothing but data. The data moves above all the code as usual; the code keeps its place and the hole stays in it. */
+            need(d1 > d0, "data below code");
+            uint64_t last = (d1 - 1) & ~4095ull;               // the data's last page
+            for (auto &p : code) {
+                if (p.vaddr + p.memsz <= d0) continue;
+                need(p.vaddr >= last + 4096, "data below code, on a page with code");
+                if (p.vaddr == d1) open_end = true;
+            }
+            code_above = true;
+        }
         lead = d1 > d0 ? d0 % PAGE : 0;
-        need(d1 < (8ull << 30), "MemoryError");
-        old.b.assign(d1, 0);
+        need(d1 < (8ull << 30) && code_end < (8ull << 30), "MemoryError");
+        old.b.assign(code_above ? std::max(d1, code_end) : d1, 0);
         for (auto &p : loads) {
             r.check(p.off, p.filesz);
             if (p.vaddr + p.filesz > old.b.size()) {                 // Python's slice assignment grows the array
@@ -135,6 +149,7 @@ struct Image {
                 uint32_t kind; uint64_t flags, addr, size;
                 memcpy(&kind, &raw[o + 4], 4); memcpy(&flags, &raw[o + 8], 8); memcpy(&addr, &raw[o + 16], 8); memcpy(&size, &raw[o + 32], 8);
                 if (kind == 1 && (flags & 4) && size) text.push_back({ addr, addr + (size & ~3ull) });
+                if (addr && size) sections.push_back({ addr, size });
             }
         }
         if (text.empty()) for (auto &p : code) if (p.flags & 1) text.push_back({ p.vaddr, p.vaddr + (p.memsz & ~3ull) });
@@ -152,8 +167,8 @@ struct Image {
 
     bool has(int64_t k) const { return dyn.count(k); }
     uint64_t get(int64_t k, uint64_t d = 0) const { auto i = dyn.find(k); return i == dyn.end() ? d : i->second; }
-    bool in_data(int64_t v) const { return d1 > d0 && (int64_t)d0 <= v && v <= (int64_t)d1; }
-    bool in_data_u(uint64_t v) const { return d1 > d0 && d0 <= v && v <= d1; }
+    bool in_data(int64_t v) const { return d1 > d0 && (int64_t)d0 <= v && (open_end ? v < (int64_t)d1 : v <= (int64_t)d1); }
+    bool in_data_u(uint64_t v) const { return d1 > d0 && d0 <= v && (open_end ? v < d1 : v <= d1); }
     uint64_t moved(uint64_t v) const { return in_data_u(v) ? v + shift : v; }
     int64_t here() const { return (int64_t)(added_at + 4 * added.size()); }
     int64_t add(const std::vector<Word> &w) { int64_t a = here(); added.insert(added.end(), w.begin(), w.end()); return a; }
@@ -214,7 +229,7 @@ struct Image {
         if (t.mask) entryw.push_back(plain(0x927DF210));
         entryw.push_back(plain(0xF9400000u | (t.entry / 8) << 10 | 16 << 5 | 16));
         entryw.push_back(plain(0xD61F0200));
-        int64_t d0p = d0 >> 12, d1p = d1 >> 12;
+        int64_t d0p = d0 >> 12, d1p = (code_above ? d1 - 1 : d1) >> 12;     // with code above, never its first page
         for (auto &range : text) {
             uint64_t lo = range.first, hi = range.second;
             size_t n = hi > lo ? (hi - lo) / 4 : 0;
@@ -352,10 +367,35 @@ struct Image {
         if (p.n == 4) { int32_t v; old.check(p.at, 4); memcpy(&v, &old.b[p.at], 4); int64_t x = (int64_t)v + shift; need(x >= INT32_MIN && x <= INT32_MAX, "OverflowError"); int32_t y = (int32_t)x; mem.check(p.at, 4); memcpy(&mem.b[p.at], &y, 4); }
         else { int64_t v; old.check(p.at, 8); memcpy(&v, &old.b[p.at], 8); v += shift; mem.check(p.at, 8); memcpy(&mem.b[p.at], &v, 8); }
     }
+    /* Where the exception frames end. Not every library ends them with a zero word (that comes from the C library's crtend, which a library
+     * linked without it lacks), and what follows them in the same segment is no frame: walked as frames up to the end of the code, build 11
+     * jumped from libqoe_wifi.so's last frame to a "CIE" far outside the library (IndexError). The end is the smallest of: the end of the code,
+     * the end of the section the frames are in, and the end of the last frame the header's table names. */
+    uint64_t frames_end(uint64_t frame, uint64_t hdr, uint64_t hdr_size, int count_enc, int table_enc, uint64_t table_at) {
+        uint64_t end = code_end;
+        for (auto &s : sections) if (s.first == frame) end = std::min(end, s.first + s.second);
+        if (count_enc != 0xFF && table_enc == 0x3B) {                      // the usual table: pairs of 4-byte offsets from the header
+            try {
+                Numbers c(old, table_at);
+                uint64_t n = (uint64_t)c.pointer(count_enc).v, last = 0;
+                if (n && n <= hdr_size / 8) {
+                    for (uint64_t i = 0; i < n; i++) {
+                        int32_t f; old.check(c.at + 8 * i + 4, 4); memcpy(&f, &old.b[c.at + 8 * i + 4], 4);
+                        uint64_t fde = hdr + (uint64_t)(int64_t)f;
+                        last = std::max<uint64_t>(last, fde + 4 + old.u32(fde));
+                    }
+                    if (last > frame && last <= end) end = last;
+                }
+            } catch (Unsupported &) {}                                     // a table that does not read: the other limits stand
+        }
+        return end;
+    }
     std::tuple<int, int, bool> cie(uint64_t at) {
         Numbers r(old, at + 9);
+        int version = old.u8(at + 8);
         std::string aug; uint8_t c;
         while ((c = r.byte())) aug += (char)c;
+        if (version == 4) { r.byte(); r.byte(); }                         // DWARF 4: address and segment sizes
         r.uleb(); r.sleb(); r.uleb();
         int fde = 0, lsda = 0xFF;
         if (!aug.empty() && aug[0] == 'z') {
@@ -406,18 +446,21 @@ struct Image {
         for (auto &p : ph) if (p.type == EH_FRAME) { h = &p; break; }
         if (!h || !h->memsz) return;
         Numbers r(old, h->vaddr);
-        int version = r.byte(), frame_enc = r.byte(); r.byte(); r.byte();
+        int version = r.byte(), frame_enc = r.byte(), count_enc = r.byte(), table_enc = r.byte();
         if (version != 1) return;
-        uint64_t at = (uint64_t)r.pointer(frame_enc).v;
+        uint64_t frame = (uint64_t)r.pointer(frame_enc).v, at = frame;
+        uint64_t end = frames_end(frame, h->vaddr, h->memsz, count_enc, table_enc, r.at);
         std::set<int64_t> tables;
-        while (at + 4 <= code_end) {
+        while (at + 4 <= end) {
             uint32_t size = old.u32(at);
             if (!size) break;
             if (size == 0xFFFFFFFF) throw Unsupported("a very long exception table");
+            if (at + 4 + size > end) break;                                // past the frames: what follows them is no frame
             uint32_t back = old.u32(at + 4);
             if (back == 0) kinds[at] = cie(at);
             else {
                 uint64_t c = at + 4 - back;
+                if (back > at + 4 - frame) break;                          // a CIE before the first frame: not a frame either
                 auto it = kinds.find(c);
                 std::tuple<int, int, bool> k = it != kinds.end() ? it->second : (kinds[c] = cie(c));
                 int fde = std::get<0>(k), lsda = std::get<1>(k);

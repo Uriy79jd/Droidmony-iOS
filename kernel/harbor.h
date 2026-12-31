@@ -33,6 +33,7 @@ void harbor_busy(char *text, size_t room);  /* one line: which threads used the 
 void harbor_sample(void);                    /* looks at what every busy thread does right now; harbor_sampled tells what was found, in shares of one core */
 void harbor_sampled(char *text, size_t room);
 void harbor_uses(char *text, size_t room);  /* what the address space goes to */
+void harbor_refused(char *text, size_t room);        /* memory to run code that no signed pack holds, refused (kernel/mem.c) */
 void harbor_missing(char *text, size_t room);        /* what programs asked for that the kernel does not know */
 
 /* The phone. */

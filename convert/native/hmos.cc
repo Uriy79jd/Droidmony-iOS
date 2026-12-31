@@ -205,6 +205,7 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
                 try { inside(programs[i].hap, [&](Inside &x) { raw = std::move(x.raw); }, programs[i].entry); } catch (std::exception &e) { m.why = e.what(); }
                 if (m.why.empty() && raw.empty()) m.why = "not found again in its package";
             } else if (!read_file(programs[i].full, raw)) { m.why = "cannot read"; }
+            if (m.why.empty() && std::find(o.test_refuse.begin(), o.test_refuse.end(), programs[i].name) != o.test_refuse.end()) m.why = "kept for a test (DROIDMONY_TEST_REFUSE)";
             if (m.why.empty()) {
                 try { m = convert(raw, programs[i].full, target); }      // a library of a package goes by a name that is no path, as in Python (a temporary copy)
                 catch (std::exception &e) { m = Made(); m.why = e.what(); }
@@ -290,6 +291,121 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     { int fd = open((out + "/files/.droidmony/convert-report.txt").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); write_all(fd, report.data(), report.size()); close(fd); }
     { std::string l = "F /.droidmony/convert-report.txt " + std::to_string(report.size()) + " 644\n"; int fd = open((out + "/index").c_str(), O_WRONLY | O_APPEND); write_all(fd, l.data(), l.size()); close(fd); }
     std::string rm = tmp; for (auto f : { "/droidmony.para", "/volume.xml" }) unlink((rm + f).c_str()); rmdir(rm.c_str());
+    { std::string v = std::to_string(o.test_refuse.empty() ? HMOS_CONVERTER : 1) + "\n"; int fd = open((out + "/converter").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); write_all(fd, v.data(), v.size()); close(fd); }
+    return true;
+}
+
+static bool write_file(const std::string &p, const std::string &s) {
+    std::string tmp = p + ".new";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) return false;
+    bool ok = write_all(fd, s.data(), s.size()) && !fsync(fd);
+    close(fd);
+    return ok && !rename(tmp.c_str(), p.c_str());
+}
+
+bool hmos_repack_skipped(const std::string &out, bool linux_target, bool force, std::string &said, std::string &why) {
+    said.clear();
+    const Target &target = linux_target ? LINUX : APPLE;
+    bytes b;
+    int had = read_file(out + "/converter", b) ? atoi(std::string(b.begin(), b.end()).c_str()) : 1;     // no file: build 11 or older
+    if (had >= HMOS_CONVERTER && !force) return true;
+    auto done = [&]() { std::string v = std::to_string(HMOS_CONVERTER) + "\n"; return write_file(out + "/converter", v); };
+    const std::string report_path = out + "/files/.droidmony/convert-report.txt";
+    if (!read_file(report_path, b)) { done(); return true; }      // nothing to go by
+    std::vector<std::string> lines = split(std::string(b.begin(), b.end()), '\n');
+    if (!lines.empty() && lines.back().empty()) lines.pop_back();
+    // the plain files: the lines after "kept as plain files ...: N", each "NAME: why"
+    size_t head = lines.size();
+    for (size_t i = 0; i < lines.size(); i++) if (starts(lines[i], "kept as plain files")) { head = i; break; }
+    if (head == lines.size()) { done(); return true; }
+    size_t count = (size_t)atoi(lines[head].substr(lines[head].rfind(':') + 1).c_str());
+    std::vector<std::string> names;
+    for (size_t i = head + 1; i <= head + count && i < lines.size(); i++) { size_t c = lines[i].find(": "); names.push_back(lines[i].substr(0, c)); }
+    if (names.empty()) { done(); return true; }
+    if (!read_file(out + "/index", b)) { why = "no index"; return false; }
+    std::vector<std::string> index = split(std::string(b.begin(), b.end()), '\n');
+    if (!index.empty() && index.back().empty()) index.pop_back();
+    // the packs the index names; one beyond them is a leftover of a run that stopped before its index was written
+    int packs = 0;
+    for (auto &l : index) if (starts(l, "P ")) { auto w = split(l, ' '); if (w.size() >= 4) packs = std::max(packs, atoi(w[2].c_str()) + 1); }
+    auto pack_name = [&](int k) { return out + "/pack" + std::to_string(k) + (linux_target ? ".bin" : ".dylib"); };
+    for (int k = packs; k < 64; k++) { struct stat s; if (stat(pack_name(k).c_str(), &s)) break; unlink(pack_name(k).c_str()); }
+    int data = open((out + "/data.bin").c_str(), O_RDWR | O_CLOEXEC);
+    if (data < 0) { why = "cannot open data.bin"; return false; }
+    struct stat ds; fstat(data, &ds);
+    uint64_t data_was = (uint64_t)ds.st_size, data_at = up(data_was);
+    int n = packs, pk = -1; uint64_t at = 0;
+    std::vector<std::string> made, still; std::map<std::string, std::string> lines_for;
+    auto finish = [&]() -> bool {
+        if (pk < 0) return true;
+        bool ok = true;
+        if (!linux_target) {
+            bytes h, link; dylib("pack" + std::to_string(n) + ".dylib", at, h, link);
+            ok = write_all(pk, link.data(), link.size()) && pwrite(pk, h.data(), h.size(), 0) == (ssize_t)h.size();
+        }
+        ok = ok && !fsync(pk);
+        close(pk); pk = -1;
+        return ok && !rename((pack_name(n) + ".new").c_str(), pack_name(n).c_str());
+    };
+    auto fail = [&](const std::string &w) {
+        if (pk >= 0) { close(pk); unlink((pack_name(n) + ".new").c_str()); }
+        for (int k = packs; k <= n; k++) unlink(pack_name(k).c_str());
+        if (ftruncate(data, (off_t)data_was)) { }
+        close(data); why = w; return false;
+    };
+    for (auto &name : names) {
+        bytes raw;
+        if (!read_file(out + "/files" + name, raw)) { still.push_back(name + ": not there any more"); continue; }
+        Made m;
+        try { m = convert(raw, out + "/files" + name, target); } catch (std::exception &e) { m = Made(); m.why = e.what(); }
+        if (!m.program) { still.push_back(name + ": " + (m.why.empty() ? "not a program" : m.why)); continue; }
+        if (pk < 0 || at + m.code.size() > MOST) {
+            if (pk >= 0) { if (!finish()) return fail("cannot write a pack"); n++; }
+            at = 0;
+            pk = open((pack_name(n) + ".new").c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (pk < 0) return fail("cannot make a pack");
+            if (!linux_target) { bytes z(PAGE); if (!write_all(pk, z.data(), z.size())) return fail("cannot write a pack"); }
+        }
+        bytes pad(up(m.start.size()) - m.start.size());
+        if (!write_all(pk, m.code.data(), m.code.size()) || pwrite(data, m.start.data(), m.start.size(), (off_t)data_at) != (ssize_t)m.start.size() ||
+            (pad.size() && pwrite(data, pad.data(), pad.size(), (off_t)(data_at + m.start.size())) != (ssize_t)pad.size())) return fail("cannot write (is the storage full?)");
+        char line[160]; snprintf(line, sizeof line, "%d %llu %zu %llu %zu %llu %llu", n, (unsigned long long)at, m.code.size(), (unsigned long long)data_at, m.start.size(), (unsigned long long)m.span, (unsigned long long)m.entry);
+        lines_for[name] = line;
+        made.push_back(name + " (pack" + std::to_string(n) + ")");
+        at += m.code.size(); data_at += up(m.start.size());
+    }
+    if (!finish()) return fail("cannot write the last pack");
+    if (fsync(data)) return fail("cannot write data.bin");
+    // the report: the plain files that are left, and what was converted now
+    std::vector<std::string> rep(lines.begin(), lines.begin() + (long)head);
+    rep.push_back("kept as plain files (not runnable on iOS): " + std::to_string(still.size()));
+    rep.insert(rep.end(), still.begin(), still.end());
+    rep.insert(rep.end(), lines.begin() + (long)std::min(lines.size(), head + 1 + names.size()), lines.end());
+    rep.push_back("converter " + std::to_string(HMOS_CONVERTER) + " on this phone, from the files kept (no download): " + std::to_string(made.size()) + " of " + std::to_string(names.size()) + " converted now" +
+                  (made.empty() ? "" : " into pack" + std::to_string(packs) + (n > packs ? "-" + std::to_string(n) : "")) + "; the other packs are as they were");
+    for (auto &m : made) rep.push_back("  " + m);
+    std::string report; for (auto &l : rep) { report += l; report += "\n"; }
+    std::string all;
+    for (auto &l : index) {
+        std::string line = l;
+        if (starts(l, "F ")) {
+            auto w = split(l, ' ');
+            if (w.size() >= 2) {
+                auto it = lines_for.find(w[1]);
+                if (it != lines_for.end()) line = "P " + w[1] + " " + it->second;
+                else if (w[1] == "/.droidmony/convert-report.txt") line = "F " + w[1] + " " + std::to_string(report.size()) + " 644";
+            }
+        }
+        all += line; all += "\n";
+    }
+    if (!write_file(report_path, report)) return fail("cannot write the report");
+    if (!write_file(out + "/index", all)) return fail("cannot write the index");
+    close(data);
+    for (auto &k : lines_for) unlink((out + "/files" + k.first).c_str());       // in a pack now
+    done();
+    said = "converted " + std::to_string(made.size()) + " of " + std::to_string(names.size()) + " programs that an older converter had left as plain files" +
+           (made.empty() ? "" : " into pack" + std::to_string(packs) + (n > packs ? "-" + std::to_string(n) : "")) + " (converter " + std::to_string(HMOS_CONVERTER) + ", no download)";
+    for (auto &s : still) said += "; still a plain file: " + s;
     return true;
 }
 
@@ -307,6 +423,13 @@ int main(int argc, char **argv) {
     const char *para = getenv("DROIDMONY_PARA"); o.droidmony_para = para ? para : here + "../../firmware/droidmony.para";
     if (const char *s = getenv("DROIDMONY_TEST_SKIP")) o.test_skip = split(s, ',');
     if (const char *s = getenv("DROIDMONY_TEST_APPS")) { for (auto &a : split(s, ',')) if (!a.empty()) o.test_apps.push_back(a); }
+    if (const char *s = getenv("DROIDMONY_TEST_REFUSE")) { for (auto &a : split(s, ',')) if (!a.empty()) o.test_refuse.push_back(a); }
+    if (args.size() == 2 && args[0] == "--repack") {           // hmos [--linux] --repack OUT: what hmos_repack_skipped does at a start
+        std::string said, why;
+        if (!hmos_repack_skipped(args[1], o.linux_target, false, said, why)) { fprintf(stderr, "hmos: %s\n", why.c_str()); return 1; }
+        printf("%s\n", said.empty() ? "nothing to convert again" : said.c_str());
+        return 0;
+    }
     o.progress = [](const std::string &s, double) { fprintf(stderr, "%s\n", s.c_str()); };
     std::string report, why;
     if (!hmos_pack(o, report, why)) { fprintf(stderr, "hmos: %s\n", why.c_str()); return 1; }

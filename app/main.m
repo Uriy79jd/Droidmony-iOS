@@ -233,8 +233,8 @@ static char busy[24][400]; static int busy_at;
 static void note(void) {
     static os_unfair_lock one = OS_UNFAIR_LOCK_INIT; os_unfair_lock_lock(&one);
     uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    static char list[NOTES / 2], missing[NOTES / 8], uses[4096], sampled[16384];
-    harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled);
+    static char list[NOTES / 2], missing[NOTES / 8], uses[4096], sampled[16384], refused[4096];
+    harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     uint64_t m[4]; harbor_memory(m);
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n)) memset(&v, 0, sizeof v);
@@ -243,9 +243,9 @@ static void note(void) {
     for (int i = 0; i < 24; i++) { const char *b = busy[(busy_at + i) % 24]; if (*b) w += (size_t)snprintf(who + w, sizeof who - w, "%s\n", b); }
     double took = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1e6;
     double drawn[3]; harbor_drawing(drawn);
-    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nAsked for but not there\n%s",
+    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT)\n%s\nAsked for but not there\n%s",
              CFAbsoluteTimeGetCurrent() - began, harbor_running(), (unsigned long long)pictures, CFAbsoluteTimeGetCurrent() - last_picture, drawn[0], drawn[1], drawn[2], (unsigned long long)v.phys_footprint >> 20, os_proc_available_memory() >> 20, (unsigned long long)m[0] >> 20, (unsigned long long)m[1] >> 20,
-             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, took, who, sampled, uses, list, missing);
+             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, took, who, sampled, uses, list, refused, missing);
     memcpy(now->notes, next, sizeof next);
     os_unfair_lock_unlock(&one);
 }
@@ -310,7 +310,7 @@ static NSString *report(const record *r, bool all) {
     /* The short one: what stands out, and the end. */
     NSMutableArray *out = [NSMutableArray new];
     for (NSString *l in lines)
-        if ([l containsString:@" ended, status"] || [l containsString:@" ended by "] || [l containsString:@" kernel: gpu: "] || [l containsString:@"address space"] || [l containsString:@" kernel: no "] || [l containsString:@"]: no place for "] || [l containsString:@" is taken"] || [l containsString:@"kernel: signal"] || [l containsString:@"called from"] || [l containsString:@"harbor:"] || [l containsString:@"not there:"] || [l containsString:@" log F "] || [l containsString:@"exit with signal"])
+        if ([l containsString:@" ended, status"] || [l containsString:@" ended by "] || [l containsString:@" kernel: gpu: "] || [l containsString:@"address space"] || [l containsString:@" kernel: no "] || [l containsString:@"]: no place for "] || [l containsString:@" is taken"] || [l containsString:@"kernel: signal"] || [l containsString:@"called from"] || [l containsString:@"harbor:"] || [l containsString:@"not there:"] || [l containsString:@"refused to run"] || [l containsString:@" log F "] || [l containsString:@"exit with signal"])
             [out addObject:l.length > 300 ? [l substringToIndex:300] : l];
     if (out.count > 300) [out removeObjectsInRange:NSMakeRange(100, out.count - 300)];
     [s appendFormat:@"\nWhat Harbor said\n%@\n", kept];

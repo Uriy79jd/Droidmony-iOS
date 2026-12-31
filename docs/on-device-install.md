@@ -243,3 +243,32 @@ Since build 9:
   first, with binary names (build 9's report showed only the main thread, idle in its run loop);
 - the full report leaves out repeats (same line again, hilog's "Can't connect to server", jemalloc notes, the SELinux class message) and,
   when still over 1 MB, the middle of the log instead of its end.
+
+## Build 11's end found, and build 12: no code that is not from a pack (2026-12-31)
+
+Build 11's journal named the page iOS ended the app over (CODESIGNING, invalid page, ~7.8 s into every boot): netmanager (frames in
+libnetmanager_enhanced_service/adapter from pack8) `dlopen`ed `/system/lib64/libqoe_wifi.so`, one of the three programs the converter had
+left as plain files. The kernel mapped the plain file "r-x" (as r--, with the bytes copied in), netmanager jumped to +0x71dc of it, and
+iOS ends the whole process for running a page no signature covers. So "not needed to boot" was wrong: whatever loads such a file ends
+everything.
+
+Build 12:
+- **Safety net** (`kernel/mem.c`, `may_run`): without JIT (`k_port_new_code`, now set at start: a Mac, Linux, or `CS_DEBUGGED`;
+  `HARBOR_NO_JIT=1` forces the iPhone's rules on Linux) memory asked for to run code is only given where the code comes from a pack: a
+  program's code at an offset of whole host pages, not writable. Refused with EACCES, as Linux refuses it on a noexec mount: an r-x mmap
+  of a plain file, of memory (anonymous or shared), of a memory file (memfd/ashmem: JITs), of a copy of a program's code (4 KiB-only offset,
+  or writable), and mprotect(PROT_EXEC) of anything that is not a program's code from its pack (code copied into memory or read from a file,
+  as ARK does with AOT files); mremap of code is refused (it would be a copy). Copies of a program's code are no longer listed as code.
+  Each refusal is said once ("refused to run unconverted code: …") and listed in the report under "Refused to run (unconverted code, no
+  JIT)". musl's loader then fails that `dlopen` ("Permission denied") and the program goes on without the library.
+- **Converter 2** (`convert/native/image.cc`, `convert/image.py`, the same bytes): exception frames are walked only to their real end (the
+  smallest of the end of their section, the end of the last frame the frame header's table names, the end of the code) and a record whose
+  CIE lies before the first frame ends the walk: a library linked without crtend has no zero word after its frames, and what follows was
+  read as frames (`IndexError: out of range`, reproduced by test/unconverted-test.sh with the converter of build 11). DWARF 4 CIEs are read.
+  Data below code (ARK's .an files) is converted when no code shares a 4 KiB page with the data: the data moves above all the code as usual,
+  the code keeps its place. Output for every program that converted before is byte for byte the same.
+- **On the phone, once** (`hmos_repack_skipped`, called by `droidmony_ready_programs` before signing): when `system/converter` is older than
+  2 (no file: build 11 or older), the programs convert-report.txt lists as plain files are converted from those files into one more pack
+  (`pack17.dylib`), data.bin is appended to, their index lines become `P` lines, the report says what was converted; the 17 packs stay as they
+  are (nothing is downloaded, nothing else is signed again; the new pack is linked into Frameworks and signed like the others). Programs
+  that still do not convert stay plain files, and the kernel refuses to run them.

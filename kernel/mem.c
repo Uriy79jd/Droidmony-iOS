@@ -271,6 +271,22 @@ static bool place_host(int fd, uint64_t at, uint64_t len, uint64_t off, int prot
     return prot == (PROT_READ | PROT_WRITE) || !mprotect((void *)at, len, prot);
 }
 
+/* ---- code that no signed pack holds ----
+ * On an iPhone without JIT, a page that runs must be a page of a signed library: running anything else, a library kept as a plain file
+ * because the converter could not convert it (build 11: netmanager's dlopen of libqoe_wifi.so, mapped r-x from the file, copied in), code
+ * copied into memory or written by a JIT, makes iOS end the whole app ("CODESIGNING, invalid page"), every program of HarmonyOS with it.
+ * So memory asked for to run code is only given where the code comes from a pack; anything else is refused, as Linux refuses it on a
+ * filesystem mounted noexec (EACCES), once said for each file. The loader then fails that library cleanly, and the program goes on without
+ * it. With JIT (a debugged app, a Mac, Linux) it is given and may run. */
+char *k_shm_name(k_file *f);
+static bool may_run(const char *what, const char *name) {
+    if (k_port_new_code) return true;
+    char w[160]; snprintf(w, sizeof w, "%s%s%s", what, name ? " " : "", name ? name : "");
+    k_refused(w);
+    k_journal("refused", 0, 0, 4, "%s", w);
+    return false;
+}
+
 /* ---- calls ---- */
 #define CHECKS (2ull << 30)
 enum { L_MAP_SHARED = 1, L_MAP_PRIVATE = 2, L_MAP_FIXED = 0x10, L_MAP_ANON = 0x20, L_MAP_FIXED_NOREPLACE = 0x100000 };
@@ -305,6 +321,17 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
     if (p & 4) prot |= PROT_READ;
     bool fixed = flags & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE), shared = (flags & 15) != L_MAP_PRIVATE, anon = flags & L_MAP_ANON;
     if (!anon && !f) return -L_EBADF;
+    if (p & 4) {
+        /* What may run: a program's code, from its pack (place_program maps it from there), at an offset of whole 16 KiB pages and not
+         * writable (a copy cannot run). Everything else only with JIT. */
+        bool program = !anon && (f->ops == &k_program_ops || (f->inside && off >= INSIDE));
+        if (program) {
+            const k_program *g = f->p; uint64_t o = off;
+            if (f->inside) { const k_inside *i = k_inside_at(f, off); g = i ? i->prog : NULL; o = i ? off - INSIDE - i->at : 0; }
+            if (g && o < g->code_size && ((o % PAGE) || (p & 2) || (fixed && at % PAGE)) && !may_run("a copy of the code of", g->path)) return -L_EACCES;
+        } else if (!may_run(anon ? (shared ? "shared memory (JIT)" : "memory (JIT)") : f->ops == &k_shm_ops ? "a memory file (JIT)" : "the file",
+                            anon ? NULL : f->ops == &k_shm_ops ? k_shm_name(f) : f->path ? f->path : "?")) return -L_EACCES;
+    }
     uint64_t in = fixed ? at % PAGE : 0;    /* a place that is only good for Linux's smaller pages */
     if (len == CHECKS && !p && anon && !fixed) len = MIN(len, k_port_top() >> 17);   /* the C library's table for checked jumps has two bytes for each 256 KB of all addresses there could be; it needs as many as there are */
     uint64_t want = (len + 4095) & ~4095ull;    /* what Linux would map: whole small pages, no more */
@@ -359,7 +386,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
     k_region r = { .at = base, .len = len, .off = off, .prot = (uint32_t)prot, .shared = shared };
     int64_t e = 0;
     if (anon && !shared) {
-        if (!zero(base, len, prot | (p & 4 && k_port_new_code ? PROT_EXEC : 0))) e = -L_ENOMEM;
+        if (!zero(base, len, prot | (p & 4 ? PROT_EXEC : 0))) e = -L_ENOMEM;       /* (p & 4 only with JIT, see above) */
         r.off = 0;
     } else if (anon) {
         k_file *s = k_shm_new("anon", len);
@@ -379,13 +406,15 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         }
         if (!place_program(g, base, len, off, prot, fixed && has_code(m, g, base, off, MIN(len, g->code_size > off ? g->code_size - off : 0)))) e = -L_ENOMEM;
         r.name = strdup(g->path), r.shared = false, r.obj = g;
-        if (off < g->code_size) r.prot |= 4;
+        /* listed as code only where it is the pack's: a copy (a place made for 4 KiB pages, or writable) is memory like any other, and asking
+         * to run it is refused like any other (k_mprotect) */
+        if (off < g->code_size && off % PAGE == 0 && !(prot & PROT_WRITE)) r.prot |= 4;
     } else if (f->ops->map) {
         e = f->ops->map(f, base, len, prot, flags, off);
         if (!e && f->ops == &k_shm_ops) { r.obj = f->p; r.shared = true; atomic_fetch_add(&((k_shm *)f->p)->refs, 1); r.name = strdup(((k_shm *)f->p)->name); }
         else r.shared = true, r.name = f->path ? strdup(f->path) : NULL;        /* a device's: the kernel writes there, whatever the program may do, and after a fork too */
     } else if (f->host >= 0) {
-        if (!place_host(f->host, base, len, off, prot, shared)) e = -L_EACCES;
+        if (!place_host(f->host, base, len, off, prot, shared) || ((p & 4) && mprotect((void *)base, len, prot | PROT_EXEC))) e = -L_EACCES;
         r.name = f->path ? strdup(f->path) : NULL, r.obj = NULL;        /* shared: a fork must leave it alone. Put back as a copy, what is written there would reach nobody else */
     } else e = -L_ENODEV;
     if (e) { if (!fixed) munmap((void *)base, len); if (r.obj && r.shared) drop(&r); return e; }
@@ -436,6 +465,18 @@ int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t p) {
     lock(&m->l);
     int i = first_after(m, a);
     if (i == m->n || m->r[i].at > a) { unlock(&m->l); return len ? -L_ENOMEM : 0; }
+    if ((p & 4) && !k_port_new_code) {
+        /* to run what is not a program's code from its pack (code copied or written into memory, a file read in): refused before anything
+         * changes, as mmap refuses it */
+        for (int k = i; k < m->n && m->r[k].at < b; k++)
+            if (!(m->r[k].prot & 4)) {
+                char what[200]; const char *n = m->r[k].name;
+                snprintf(what, sizeof what, "%s", n && *n ? n : "memory (JIT)");
+                unlock(&m->l);
+                may_run(n && *n ? "made runnable:" : "memory (JIT)", n && *n ? what : NULL);
+                return -L_EACCES;
+            }
+    }
     for (; i < m->n && m->r[i].at < b; i++) {
         k_region *r = &m->r[i];
         uint64_t x = MAX(a, r->at), y = MIN(b, r->at + r->len);
@@ -448,7 +489,7 @@ int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t p) {
         }
         int want = odd ? prot | (int)(r->prot & 3) : prot;
         if (p & 4) want |= PROT_READ;
-        if (mprotect((void *)x, y - x, want | (p & 4 && k_port_new_code ? PROT_EXEC : 0))) { k_say("%#llx+%#llx cannot be made %d: %s", (unsigned long long)x, (unsigned long long)(y - x), (int)p, strerror(errno)); e = -L_EACCES; continue; }
+        if (mprotect((void *)x, y - x, want | (p & 4 ? PROT_EXEC : 0))) {      /* (p & 4 only with JIT, see above) */ k_say("%#llx+%#llx cannot be made %d: %s", (unsigned long long)x, (unsigned long long)(y - x), (int)p, strerror(errno)); e = -L_EACCES; continue; }
         if (r->at == x && r->at + r->len == y) r->prot = (uint32_t)want;
         else {
             k_region w = *r, n = part(&w, x, y - x);
@@ -479,6 +520,7 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
     if (at % PAGE || !len || !k_region_find(m, at, &r)) return -L_EFAULT;
     if (len <= old && !(flags & 2)) { if (len < old) k_munmap(m, at + len, old - len); return (int64_t)at; }
     if (r.obj && r.shared) return -L_ENOMEM;
+    if (r.prot & 4) return -L_ENOMEM;       /* a program's code: moved, it would be a copy, which cannot run (a JIT's code is never listed so) */
     if (!(flags & 2) && k_port_reserve(at + old, len - old)) {
         if (!zero(at + old, len - old, (int)(r.prot & 3))) return -L_ENOMEM;
         k_region n = { .at = at + old, .len = len - old, .prot = r.prot & 3 };

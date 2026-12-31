@@ -35,6 +35,27 @@ void k_missing(const char *what, uint64_t a, uint64_t b) {
     unlock(&missing_l);
     if (new) k_say("not there: %s %#llx %#llx, asked by %s", what, (unsigned long long)a, (unsigned long long)b, missing[i].who);
 }
+/* Memory asked for to run code that no signed pack holds: a library the converter could not convert (kept as a plain file), code copied into
+ * memory, a JIT. Refused without JIT (mem.c); each said once, with who asked first, and listed for the report. */
+static struct { char what[160]; char who[16]; int n; } refused[64]; static int n_refused; static k_lock refused_l = K_LOCK_INIT;
+void k_refused(const char *what) {
+    lock(&refused_l);
+    int i = 0;
+    while (i < n_refused && strncmp(refused[i].what, what, sizeof refused[i].what - 1)) i++;
+    bool new = i == n_refused && i < (int)LEN(refused);
+    if (new) { n_refused++; snprintf(refused[i].what, sizeof refused[i].what, "%s", what); if (k_self()) memcpy(refused[i].who, PROC->comm, 16); }
+    if (i < n_refused) refused[i].n++;
+    char who[17] = { 0 }; if (i < n_refused) memcpy(who, refused[i].who, 16);
+    unlock(&refused_l);
+    if (new) k_say("refused to run unconverted code: %s (asked by %s; without JIT iOS would end the app over it)", what, who);
+}
+void harbor_refused(char *text, size_t room) {
+    size_t at = 0; *text = 0;
+    lock(&refused_l);
+    for (int i = 0; i < n_refused && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s: %d times, first by %.16s\n", refused[i].what, refused[i].n, refused[i].who);
+    unlock(&refused_l);
+    if (!n_refused) snprintf(text, room, "nothing\n");
+}
 void harbor_missing(char *text, size_t room) {
     size_t at = 0; *text = 0;
     for (int i = 0; i < n_missing && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s %#llx %#llx: %d times, first %s\n", missing[i].what, (unsigned long long)missing[i].a, (unsigned long long)missing[i].b, missing[i].n, missing[i].who);
@@ -98,7 +119,7 @@ static char *environment[] = { "PATH=/usr/local/bin:/bin:/usr/bin", "HOME=/", "T
     "GALLIUM_DRIVER=softpipe",              /* the stock graphics driver's other way to draw writes machine code, which iOS does not let an app run */
     NULL };
 static int start(const char *path, const char *const *argv, char *const *envp, char *why, size_t room) {
-    if (k_port_new_code && !getenv("HARBOR_SOFTPIPE")) environment[LEN(environment) - 2] = NULL;
+    if (k_port_new_code_always && !getenv("HARBOR_SOFTPIPE")) environment[LEN(environment) - 2] = NULL;
     k_process *p = k_process_new(NULL);
     for (int i = 0; i < 3; i++) p->fd[i] = k_file_new(&k_console_ops, (void *)(uint64_t)(i ? i : 1), 2);
     int64_t e;

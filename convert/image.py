@@ -118,17 +118,31 @@ class Image:
         self.d0 = min((p[3] for p in data), default=up(self.code_end, 4096)) & ~4095
         self.d1 = max((p[3] + p[6] for p in data), default=self.d0)
         self.d1_file = max((p[3] + p[5] for p in data), default=self.d0)
-        need(self.d0 >= up(self.code_end, 4096), "data below code")
+        self.code_above = self.open_end = False
+        if self.d0 < up(self.code_end, 4096):
+            # Data below (some of the) code (ArkCompiler's .an files): allowed when no code shares a 4 KiB page with the data. The data moves above
+            # all the code as usual; the code keeps its place.
+            need(self.d1 > self.d0, "data below code")
+            last = (self.d1 - 1) & ~4095
+            for p in code:
+                if p[3] + p[6] <= self.d0:
+                    continue
+                need(p[3] >= last + 4096, "data below code, on a page with code")
+                self.open_end |= p[3] == self.d1
+            self.code_above = True
         # What lay on a page of its own must do so afterwards: the web engine ends when a part of its data that it locks does not begin with a page.
         self.lead = self.d0 % PAGE if self.d1 > self.d0 else 0
-        self.old = bytearray(self.d1)                       # as it would be in memory, before anything moves
+        self.old = bytearray(max(self.d1, self.code_end) if self.code_above else self.d1)    # as it would be in memory, before anything moves
         for p in loads:
             self.old[p[3]:p[3] + p[5]] = raw[p[2]:p[2] + p[5]]
         self.text = []                                      # where instructions are
+        self.sections = []                                  # every section with an address
         for i in range(shnum if shoff and shoff + shsize * shnum <= len(raw) else 0):
             _, kind, flags, addr, _, size = struct.unpack_from("<IIQQQQ", raw, shoff + shsize * i)
             if kind == 1 and flags & 4 and size:
                 self.text.append((addr, addr + (size & ~3)))
+            if addr and size:
+                self.sections.append((addr, size))
         if not self.text:
             self.text = [(p[3], p[3] + (p[6] & ~3)) for p in code if p[1] & 1]
         self.dyn = {}
@@ -148,7 +162,7 @@ class Image:
     # ---- helpers ----
 
     def in_data(self, v):
-        return self.d0 <= v <= self.d1 and self.d1 > self.d0
+        return self.d1 > self.d0 and self.d0 <= v and (v < self.d1 if self.open_end else v <= self.d1)
 
     def moved(self, v):
         return v + self.shift if self.in_data(v) else v
@@ -201,7 +215,7 @@ class Image:
         t, old = self.t, self.old
         entry = [t["base"] | 16] + ([0x927DF210] if t["mask"] else []) + [0xF9400000 | (t["entry"] // 8) << 10 | 16 << 5 | 16, 0xD61F0200]
         self.entry_stub = None
-        d0, d1 = self.d0 >> 12, self.d1 >> 12
+        d0, d1 = self.d0 >> 12, (self.d1 - 1 if self.code_above else self.d1) >> 12     # with code above, never its first page
         for lo, hi in self.text:
             w = np.frombuffer(bytes(old[lo:hi]), dtype="<u4")
             pc = lo + 4 * np.arange(len(w), dtype=np.int64)
@@ -335,6 +349,7 @@ class Image:
         if version != 1:
             return
         _, _, frame = r.pointer(frame_enc)
+        end = self.frames_end(frame, header[3], header[6], count_enc, table_enc, r.at)
         done, kinds = set(), {}
 
         def fix(at, n, to):
@@ -349,6 +364,8 @@ class Image:
             aug = b""
             while (c := r.byte()):
                 aug += bytes([c])
+            if self.old[at + 8] == 4:                       # DWARF 4: address and segment sizes
+                r.byte(), r.byte()
             r.uleb(), r.sleb(), r.uleb()
             fde, lsda = 0, 0xFF
             if aug[:1] == b"z":
@@ -398,15 +415,19 @@ class Image:
                 fix(*Numbers(self.old, table - i * n).pointer(kind))
 
         at, tables = frame, set()
-        while at + 4 <= self.code_end:
+        while at + 4 <= end:
             size = self.u32(at)
             if not size:
                 break
             if size == 0xFFFFFFFF:
                 raise Unsupported("a very long exception table")
+            if at + 4 + size > end:                         # past the frames: what follows them is no frame
+                break
             back = self.u32(at + 4)
             if back == 0:
                 kinds[at] = cie(at)
+            elif back > at + 4 - frame:                     # a CIE before the first frame: not a frame either
+                break
             else:
                 fde, lsda, long = kinds.get(at + 4 - back) or kinds.setdefault(at + 4 - back, cie(at + 4 - back))
                 if long and lsda != 0xFF:
@@ -417,6 +438,31 @@ class Image:
                         tables.add(to)
                         types(to)
             at += 4 + size
+
+    def frames_end(self, frame, hdr, hdr_size, count_enc, table_enc, table_at):
+        """Where the exception frames end: not every library ends them with a zero word (crtend's), and what follows them is no frame (build 11:
+        libqoe_wifi.so, IndexError). The smallest of the end of the code, the end of their section, the end of the last frame the header names."""
+        end = self.code_end
+        for a, n in self.sections:
+            if a == frame:
+                end = min(end, a + n)
+        if count_enc != 0xFF and table_enc == 0x3B:
+            try:
+                r = Numbers(self.old, table_at)
+                _, _, n = r.pointer(count_enc)
+                if 0 < n <= hdr_size // 8:
+                    last = 0
+                    for i in range(n):
+                        f, = struct.unpack_from("<i", self.old, r.at + 8 * i + 4)
+                        fde = hdr + f
+                        if fde < 0 or fde + 4 > len(self.old):
+                            raise IndexError
+                        last = max(last, fde + 4 + self.u32(fde))
+                    if frame < last <= end:
+                        end = last
+            except (IndexError, struct.error, KeyError):
+                pass
+        return end
 
     def dynamic(self, relocations):
         if not self.dyn:

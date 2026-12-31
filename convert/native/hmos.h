@@ -11,5 +11,15 @@ struct HmosOptions {
     std::vector<std::string> test_skip, test_apps; // DROIDMONY_TEST_SKIP / DROIDMONY_TEST_APPS, for the test machine only
     std::function<void(const std::string &, double share)> progress;   // share 0..1 or -1
     uint64_t memory_budget = 192ull << 20;         // programs being converted at once, about 3x their size each (one larger alone)
+    std::vector<std::string> test_refuse;          // DROIDMONY_TEST_REFUSE: programs kept as plain files as if they could not be converted (tests)
 };
 bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why);
+
+// The converter's version, written to OUT/converter by hmos_pack. 2 (build 12): exception frames without their zero word (libqoe_wifi.so,
+// "IndexError: out of range"), data below code (ArkCompiler's .an files).
+const int HMOS_CONVERTER = 2;
+// At a start: the programs an older converter kept as plain files (convert-report.txt) converted again from those files, into one more
+// pack (packN after the last), data.bin and index changed to match; the other packs are left as they are, nothing is downloaded. Does
+// nothing when OUT/converter is HMOS_CONVERTER already (unless force). said: what happened, for the log ("" when nothing). False only when
+// something went wrong on the way (why); the system is then as it was.
+bool hmos_repack_skipped(const std::string &out, bool linux_target, bool force, std::string &said, std::string &why);

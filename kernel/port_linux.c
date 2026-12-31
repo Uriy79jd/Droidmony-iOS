@@ -14,8 +14,10 @@ void k_port_signals(void);
 
 k_thread *k_self(void) { return slots.thread; }
 
-const bool k_port_new_code = true;
+const bool k_port_new_code_always = true;
+bool k_port_new_code = true;
 bool k_port_init(void) {
+    if (getenv("HARBOR_NO_JIT")) k_port_new_code = false;     /* as on an iPhone */
     uint64_t base; __asm__("mrs %0, tpidr_el0" : "=r"(base));
     if ((uint64_t)&slots != base + 16) {        /* local-exec TLS of the main program; a dlopen()ed Harbor has its TLS elsewhere */
         snprintf(k_port_problem, sizeof k_port_problem, "Harbor's thread slots must be the first thread-local memory of the main program (tpidr_el0+16), they are at tpidr_el0%+lld: is Harbor loaded as a library?", (long long)((uint64_t)&slots - base));
