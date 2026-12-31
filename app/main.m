@@ -17,6 +17,7 @@ void sound_ready(void (*say)(NSString *));          /* sound.m */
 void air_ready(void);                                /* air.m */
 void movie_ready(void (*say)(NSString *));          /* movie.m */
 void metrics_ready(NSString *file, void (*say)(NSString *));     /* metrics.m: what iOS itself recorded about ends of earlier runs (MetricKit) */
+void metrics_journals(NSArray<NSString *> *files);              /* metrics.m: the kernel's journals of earlier runs, where it looks addresses up */
 #include <mach/mach.h>
 #include <dispatch/dispatch.h>
 #include <os/lock.h>
@@ -145,6 +146,7 @@ static void heartbeat(void) {
     if (!now->least_allowed || b.allowed < now->least_allowed) now->least_allowed = b.allowed;
     if (b.used > now->most_used) now->most_used = b.used;
     now->beat_at = t;
+    if (booted) harbor_note_images();          /* a library iOS loaded since: into the list an address is looked up in after the run */
     if (booted && !well && t - now->booted_at > 300) { well = true; [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"endedUnexpectedly"]; }
     /* memory running short: who has it, written down while that is still possible (iOS ends the app at its limit without a word) */
     if (booted && b.allowed < 1200 && b.allowed + 250 < told) {
@@ -152,6 +154,19 @@ static void heartbeat(void) {
         static char who[24 << 10]; harbor_list(who, sizeof who);
         say([NSString stringWithFormat:@"harbor: memory running short: %u MB used, %u MB still allowed, %u programs, %u threads; the programs (number, parent, threads, MB, name):\n%s", b.used, b.allowed, b.programs, b.threads, who]);
     }
+}
+/* The kernel's journal of where it mapped what, and the list of the images loaded (kernel/journal.c, k_port_images), of the last three runs:
+ * this run writes over the oldest; an address in iOS's record of an earlier end (MetricKit) is looked up in the other two (app/metrics.m). */
+static void journals_ready(void) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    NSInteger slot = ([u integerForKey:@"journalSlot"] + 1) % 3;
+    [u setInteger:slot forKey:@"journalSlot"];
+    NSString *j = in_folder([NSString stringWithFormat:@"journal-%ld.bin", (long)slot]), *images = [[j stringByDeletingPathExtension] stringByAppendingPathExtension:@"txt"];
+    [NSFileManager.defaultManager removeItemAtPath:images error:nil];
+    setenv("HARBOR_JOURNAL", j.fileSystemRepresentation, 1), setenv("HARBOR_IMAGES", images.fileSystemRepresentation, 1);
+    NSMutableArray *earlier = [NSMutableArray new];
+    for (int k = 1; k < 3; k++) [earlier addObject:in_folder([NSString stringWithFormat:@"journal-%ld.bin", (long)((slot + 3 - k) % 3)])];
+    metrics_journals(earlier);
 }
 static const char *const run_states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
 static NSString *last_lines(NSString *t, NSUInteger k) {
@@ -182,7 +197,7 @@ static NSString *ending(const record *r) {
 static NSString *ios_record(void) {
     NSString *t = [NSString stringWithContentsOfFile:in_folder(@"ios-diagnostics.txt") encoding:NSUTF8StringEncoding error:nil];
     if (!t.length) return @"(nothing yet: iOS hands its records over at a later start, sometimes a day later)\n";
-    return t.length > 12000 ? [@"...\n" stringByAppendingString:[t substringFromIndex:t.length - 12000]] : t;
+    return t.length > 24000 ? [@"...\n" stringByAppendingString:[t substringFromIndex:t.length - 24000]] : t;
 }
 /* The full log without what only repeats: the same line again and again, hilog's "Can't connect to server" (no hilogd yet), jemalloc's note
  * at each start of a program, SELinux's "Unknown class parameter_service" inside init's lines. */
@@ -837,6 +852,7 @@ DROIDMONY_CLASS(App) @interface App : UIResponder <UIApplicationDelegate>
     say([@"harbor: " stringByAppendingString:device()]);
     if (*early_before()) say([@"harbor: the run before: " stringByAppendingString:@(early_before())]);
     setenv("HARBOR_VERBOSE", "1", 1);
+    journals_ready();
     metrics_ready(in_folder(@"ios-diagnostics.txt"), say);
     harbor_crash_hook = early_on_signal;
     /* The device's serial number for HarmonyOS, made once: "DRMY" and twelve characters, as Droidmony does (Identity.serial). */

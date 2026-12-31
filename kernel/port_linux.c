@@ -146,3 +146,15 @@ bool k_port_chip_sign(k_chip_key *k, int kind, const uint8_t *msg, size_t len, u
 }
 void k_port_chip_free(k_chip_key *k) { if (k->path[0]) unlink(k->path); k->path[0] = 0; }
 #endif
+
+/* the host's loaded images, for looking up an address after the run: on Linux its own maps say it all */
+void k_port_images(const char *why) {
+    const char *p = getenv("HARBOR_IMAGES");
+    FILE *f = p && *p ? fopen(p, "a") : NULL, *m = f ? fopen("/proc/self/maps", "r") : NULL;
+    if (f) fprintf(f, "images %s\n", why);
+    char line[600];
+    while (m && fgets(line, sizeof line, m)) if (strchr(line, '/')) fputs(line, f);
+    if (m) fclose(m);
+    if (f) fclose(f);
+}
+void harbor_note_images(void) {}

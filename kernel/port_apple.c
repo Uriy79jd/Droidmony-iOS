@@ -14,6 +14,8 @@
 #include <resolv.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* On iOS these three are private; the plain ones do the same within one task. */
@@ -69,10 +71,88 @@ void k_port_set_tls(uint64_t v) { slots()[TLS] = v; }
 uint64_t k_port_tls(void) { return slots()[TLS]; }
 
 static void probe(void);
+
+/* ---- what the host has loaded, for looking up an address after the run (iOS names only addresses when it ends the app) ---- */
+static uint32_t be32(const void *p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+static intptr_t slide_of(const struct mach_header_64 *h) {
+    for (uint32_t k = _dyld_image_count(); k--;) if ((const void *)_dyld_get_image_header(k) == (const void *)h) return _dyld_get_image_vmaddr_slide(k);
+    return 0;
+}
+/* each segment of a loaded image: name, start, end, protections */
+typedef void (*segment_fn)(void *arg, const char *name, uint64_t from, uint64_t to, int prot, int most, uint64_t fileoff, uint64_t filesize);
+static void segments(const struct mach_header_64 *h, intptr_t slide, segment_fn fn, void *arg) {
+    if (!h || h->magic != MH_MAGIC_64) return;
+    const uint8_t *c = (const uint8_t *)(h + 1);
+    for (uint32_t i = 0; i < h->ncmds; i++, c += ((const struct load_command *)c)->cmdsize) {
+        const struct segment_command_64 *g = (const void *)c;
+        if (g->cmd != LC_SEGMENT_64 || !g->vmsize || !strcmp(g->segname, "__PAGEZERO")) continue;
+        char name[17] = { 0 }; memcpy(name, g->segname, 16);
+        fn(arg, name, g->vmaddr + (uint64_t)slide, g->vmaddr + (uint64_t)slide + g->vmsize, g->initprot, g->maxprot, g->fileoff, g->filesize);
+    }
+}
+typedef struct { uint64_t lo, hi, text_lo, text_hi, link_lo, link_hi, link_fileoff; FILE *f; } image_span;
+static void span_of(void *arg, const char *name, uint64_t from, uint64_t to, int prot, int most, uint64_t fileoff, uint64_t filesize) {
+    image_span *s = arg;
+    if (!s->lo || from < s->lo) s->lo = from;
+    if (to > s->hi) s->hi = to;
+    if (!strcmp(name, "__TEXT")) s->text_lo = from, s->text_hi = to;
+    if (!strcmp(name, "__LINKEDIT")) s->link_lo = from, s->link_hi = to, s->link_fileoff = fileoff;
+    if (s->f) fprintf(s->f, "  %s %#llx-%#llx %c%c%c/%c%c%c file %#llx+%#llx\n", name, (unsigned long long)from, (unsigned long long)to, prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-', prot & 4 ? 'x' : '-',
+                      most & 1 ? 'r' : '-', most & 2 ? 'w' : '-', most & 4 ? 'x' : '-', (unsigned long long)fileoff, (unsigned long long)filesize);
+}
+/* The code signature of a loaded image as the kernel took it (from __LINKEDIT): its page size, hash, how much it covers. */
+static void signature_of(const struct mach_header_64 *h, const image_span *s, char *out, size_t room) {
+    snprintf(out, room, "no signature");
+    const uint8_t *c = (const uint8_t *)(h + 1);
+    for (uint32_t i = 0; i < h->ncmds; i++, c += ((const struct load_command *)c)->cmdsize) {
+        const struct linkedit_data_command *l = (const void *)c;
+        if (l->cmd != LC_CODE_SIGNATURE) continue;
+        if (!s->link_lo || l->dataoff < s->link_fileoff || s->link_lo + (l->dataoff - s->link_fileoff) + 12 > s->link_hi) { snprintf(out, room, "signature at file %#x+%#x outside __LINKEDIT", l->dataoff, l->datasize); return; }
+        const uint8_t *b = (const uint8_t *)(s->link_lo + (l->dataoff - s->link_fileoff));
+        if (be32(b) != 0xfade0cc0) { snprintf(out, room, "signature at file %#x+%#x: no superblob (%#x)", l->dataoff, l->datasize, be32(b)); return; }
+        uint32_t n = be32(b + 8); size_t at = 0;
+        at += (size_t)snprintf(out, room, "signature at file %#x+%#x:", l->dataoff, l->datasize);
+        for (uint32_t k = 0; k < n && k < 16 && at < room; k++) {
+            uint32_t type = be32(b + 12 + 8 * k), off = be32(b + 16 + 8 * k);
+            if (off + 44 > l->datasize || (type != 0 && (type < 0x1000 || type > 0x1004))) continue;
+            const uint8_t *d = b + off;
+            if (be32(d) != 0xfade0c02) continue;
+            uint32_t version = be32(d + 8), flags = be32(d + 12), special = be32(d + 24), slots = be32(d + 28), limit = be32(d + 32);
+            at += (size_t)snprintf(out + at, room - at, " CD v%#x flags %#x hash %u/%u bytes, page %u, %u code + %u special slots, code limit %#x%s;", version, flags, d[37], d[36],
+                                   d[39] ? 1u << d[39] : 0, slots, special, limit, (uint64_t)limit < (uint64_t)(s->text_hi - s->text_lo) ? " (LESS THAN __TEXT)" : "");
+        }
+        return;
+    }
+}
+static FILE *images_file(void) {
+    const char *p = getenv("HARBOR_IMAGES");
+    return p && *p ? fopen(p, "a") : NULL;
+}
+static uint32_t images_told;
+void k_port_images(const char *why) {
+    FILE *f = images_file();
+    if (!f) return;
+    uint32_t n = _dyld_image_count();
+    struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+    fprintf(f, "images %.3f %s: %u\n", (double)t.tv_sec + t.tv_nsec / 1e9, why, n);
+    for (uint32_t k = 0; k < n; k++) {
+        const struct mach_header_64 *h = (const void *)_dyld_get_image_header(k);
+        image_span s = { 0 }; segments(h, _dyld_get_image_vmaddr_slide(k), span_of, &s);
+        const char *name = _dyld_get_image_name(k);
+        /* the system's own (from the shared cache) by name only: there are hundreds, and they are not what iOS would end the app over */
+        bool system = name && (!strncmp(name, "/System/", 8) || !strncmp(name, "/usr/lib/", 9));
+        fprintf(f, "image %u %#llx-%#llx %#llx %s\n", k, (unsigned long long)s.lo, (unsigned long long)s.hi, (unsigned long long)(uintptr_t)h, name ? name : "?");
+        if (!system) { image_span d = { .f = f }; segments(h, _dyld_get_image_vmaddr_slide(k), span_of, &d); }
+    }
+    fclose(f);
+    images_told = n;
+}
+void harbor_note_images(void) { if (_dyld_image_count() != images_told && getenv("HARBOR_IMAGES")) k_port_images("changed"); }
+
 bool k_port_packs(const char *dir) {
     for (int i = 0; i < 64; i++) {
         char p[1200], end[64];
-        /* the app's frameworks first (app/install.mm signs a copy of each pack there: beside the data they do not load on iOS), then the
+        /* the app's frameworks first (app/install.mm makes each pack a framework there: beside the data they do not load on iOS), then the
          * packs beside the data (JIT: unsigned), then a Frameworks folder beside the data */
         const char *fw = getenv("HARBOR_FRAMEWORKS");
         p[0] = 0;
@@ -80,14 +160,22 @@ bool k_port_packs(const char *dir) {
         if (!fw || access(p, R_OK)) snprintf(p, sizeof p, "%s/pack%d.dylib", dir, i);
         if (access(p, R_OK)) snprintf(p, sizeof p, "%s/../Frameworks/pack%d.framework/pack%d", dir, i, i);
         if (access(p, R_OK)) { if (i) probe(); return i > 0; }
-        if (!dlopen(p, RTLD_NOW | RTLD_LOCAL)) { k_say("%s", dlerror()); return false; }
+        uint64_t t0 = k_now();
+        if (!dlopen(p, RTLD_NOW | RTLD_LOCAL)) { k_say("pack%d: dlopen %s: %s", i, p, dlerror()); return false; }
         snprintf(end, sizeof end, "/%s", strrchr(p, '/') + 1);
+        const struct mach_header_64 *h = NULL;
         for (uint32_t k = _dyld_image_count(); k-- && !packs[i];) {
             const char *name = _dyld_get_image_name(k);
             size_t a = name ? strlen(name) : 0, b = strlen(end);
-            if (a > b && !strcmp(name + a - b, end)) packs[i] = (const char *)_dyld_get_image_header(k) + PAGE;
+            if (a > b && !strcmp(name + a - b, end)) h = (const void *)_dyld_get_image_header(k), packs[i] = (const char *)h + PAGE;
         }
-        if (!packs[i]) return false;
+        if (!packs[i]) { k_say("pack%d: %s is loaded, but dyld does not list it", i, p); return false; }
+        /* where it lies, so that an address iOS names after the run can be told to be in it (and at which place of the pack) */
+        image_span s = { 0 }; segments(h, slide_of(h), span_of, &s);
+        struct stat st; char sig[600]; signature_of(h, &s, sig, sizeof sig);
+        k_say("pack%d: %s: loaded in %.0f ms at %#llx: __TEXT %#llx-%#llx, __LINKEDIT %#llx-%#llx, file %lld bytes, inode %llu; %s", i, p, (double)(k_now() - t0) / 1e6, (unsigned long long)(uintptr_t)h,
+              (unsigned long long)s.text_lo, (unsigned long long)s.text_hi, (unsigned long long)s.link_lo, (unsigned long long)s.link_hi, stat(p, &st) ? -1ll : (long long)st.st_size, stat(p, &st) ? 0ull : (unsigned long long)st.st_ino, sig);
+        k_journal("pack", s.lo, s.hi - s.lo, 5, "pack%d %s __TEXT %#llx-%#llx", i, p, (unsigned long long)s.text_lo, (unsigned long long)s.text_hi);
     }
     return true;
 }

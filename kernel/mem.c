@@ -234,6 +234,7 @@ static bool place_program(const k_program *p, uint64_t at, uint64_t len, uint64_
         if (off < code) k_port_read_code(p->pack, p->code_at + off, (void *)to, code - off), to += code - off, off = code;
         if (off < data && !read_at(k_data_file, to, data - off, p->data_at + off - p->code_size)) return false;
         if (prot != (PROT_READ | PROT_WRITE)) mprotect((void *)at, stop - at, prot & (PROT_READ | PROT_WRITE));
+        k_journal("copy", at, stop - at, prot & 3, "%s +%#llx (pack%d+%#llx, data.bin+%#llx)", p->path, (unsigned long long)off, p->pack, (unsigned long long)p->code_at, (unsigned long long)p->data_at);
         return true;
     }
     if (off < code) {
@@ -241,8 +242,10 @@ static bool place_program(const k_program *p, uint64_t at, uint64_t len, uint64_
             if (!zero(at, FIT(code - off), PROT_READ | PROT_WRITE)) return false;
             k_port_read_code(p->pack, p->code_at + off, (void *)at, code - off);
             if (!(prot & PROT_WRITE)) mprotect((void *)at, FIT(code - off), PROT_READ);
+            k_journal("codecopy", at, FIT(code - off), prot & 3, "%s +%#llx pack%d+%#llx", p->path, (unsigned long long)off, p->pack, (unsigned long long)(p->code_at + off));
         } else if (there) ;                     /* the linker maps the whole file first, then each part of it at the same place again */
-        else if (!k_port_code(at, p->pack, p->code_at + off, code - off)) return false;
+        else if (!k_port_code(at, p->pack, p->code_at + off, code - off)) { k_journal("code-failed", at, code - off, 5, "%s pack%d+%#llx", p->path, p->pack, (unsigned long long)(p->code_at + off)); return false; }
+        else k_journal("code", at, code - off, 5, "%s +%#llx pack%d+%#llx", p->path, (unsigned long long)off, p->pack, (unsigned long long)(p->code_at + off));
         at += code - off, off = code;
     }
     if (off < data) {
@@ -250,6 +253,7 @@ static bool place_program(const k_program *p, uint64_t at, uint64_t len, uint64_
             if (!zero(at, FIT(data - off), PROT_READ | PROT_WRITE) || !read_at(k_data_file, at, data - off, p->data_at + off - p->code_size)) return false;
         } else if (mmap((void *)at, data - off, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, k_data_file, (off_t)(p->data_at + off - p->code_size)) == MAP_FAILED) { k_say("no data at %#llx+%#llx: %s", (unsigned long long)at, (unsigned long long)(data - off), strerror(errno)); return false; }
         if (prot != (PROT_READ | PROT_WRITE)) mprotect((void *)at, FIT(data - off), prot & (PROT_READ | PROT_WRITE));
+        k_journal(off % PAGE ? "datacopy" : "data", at, data - off, prot & 3, "%s +%#llx data.bin+%#llx", p->path, (unsigned long long)off, (unsigned long long)(p->data_at + off - p->code_size));
         at += data - off, off = data;
     }
     bool ok = off >= end || zero(at, FIT(end - off), prot & (PROT_READ | PROT_WRITE));
@@ -328,6 +332,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         memset((void *)at, 0, want);
         if (bytes) memcpy((void *)at, bytes, (size_t)got), free(bytes);
         k_mprotect(at, want, (uint64_t)prot);   /* the list too: it may still hold what was here before */
+        k_journal("fill", at, want, prot, "%s off %#llx (copied in)", anon ? "anon" : f->path ? f->path : "?", (unsigned long long)off);
         return (int64_t)at;
     }
     if (fixed) {
@@ -384,6 +389,8 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         r.name = f->path ? strdup(f->path) : NULL, r.obj = NULL;        /* shared: a fork must leave it alone. Put back as a copy, what is written there would reach nobody else */
     } else e = -L_ENODEV;
     if (e) { if (!fixed) munmap((void *)base, len); if (r.obj && r.shared) drop(&r); return e; }
+    if (!anon || shared) k_journal("map", base, len, prot | (p & 4 ? 4 : 0), "%s %s off %#llx%s", anon ? "shared-anon" : f->ops == &k_program_ops || f->inside ? "program" : f->ops->map ? f->ops->name : "file",
+                                   r.name ? r.name : f && f->path ? f->path : "?", (unsigned long long)off, shared ? " shared" : "");
     lock(&m->l);
     note(m, r);
     unlock(&m->l);
@@ -410,6 +417,7 @@ int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len) {
     k_thread *t = k_self();
     if (t && t->proc->mem == m && on_it(at, len) && !t->late_unmap[1]) { t->late_unmap[0] = at, t->late_unmap[1] = len; return 0; }
     lock(&m->l);
+    k_journal("unmap", at, len, 0, "%s", "");
     for (int i = first_after(m, at); i < m->n && m->r[i].at < at + len; i++) {
         uint64_t a = MAX(at, m->r[i].at), b = MIN(at + len, m->r[i].at + m->r[i].len);
         unmap(m, a, b, m->out);
@@ -482,6 +490,7 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
         /* The C library exchanges parts of its table for checked jumps like this, while other threads look things up in it. */
         if (!k_port_move(at, to, len)) return -L_ENOMEM;
         lock(&m->l); cut(m, at, len); note(m, (k_region){ .at = to, .len = len, .prot = r.prot & 3 }); unlock(&m->l);
+        k_journal("moved", to, len, (int)(r.prot & 3), "from %#llx", (unsigned long long)at);
         return (int64_t)to;
     }
     int64_t p = k_mmap(flags & 2 ? to : 0, len, PROT_READ | PROT_WRITE, L_MAP_PRIVATE | L_MAP_ANON | (flags & 2 ? L_MAP_FIXED : 0), NULL, 0);
@@ -497,6 +506,7 @@ int64_t k_load(k_memory *m, const k_program *g) {
     if (!at) return -L_ENOMEM;
     if (!place_program(g, at, g->span, 0, PROT_READ, false) ||
         (g->span > g->code_size && mprotect((void *)(at + g->code_size), g->span - g->code_size, PROT_READ | PROT_WRITE))) { munmap((void *)at, g->span); return -L_ENOMEM; }
+    k_journal("load", at, g->span, 5, "%s pack%d+%#llx data.bin+%#llx code %#llx", g->path, g->pack, (unsigned long long)g->code_at, (unsigned long long)g->data_at, (unsigned long long)g->code_size);
     lock(&m->l);
     note(m, (k_region){ .at = at, .len = g->code_size, .prot = 5, .obj = g, .name = strdup(g->path) });
     if (g->span > g->code_size) note(m, (k_region){ .at = at + g->code_size, .len = g->span - g->code_size, .off = g->code_size, .prot = 3, .obj = g, .name = strdup(g->path) });
@@ -653,7 +663,12 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
         if (((m->r[i].prot & 3) != 3 && !ro) || m->r[i].shared) continue;
         copying c = { m->r[i].at, m->r[i].len, NULL };
         if (!k_try(copy_out, &c)) k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
-        else s->copy[i] = c.copy;
+        else {
+            s->copy[i] = c.copy;
+            /* the copies lie wherever the host puts them (high up, like the address build 9's end named): which one was what */
+            if (c.copy) k_journal("saved", (uint64_t)c.copy, c.len, (int)(m->r[i].prot & 3), "copy of %#llx for %s[%d] %s off %#llx", (unsigned long long)c.at, owner->comm, owner->pid,
+                                  m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-", (unsigned long long)m->r[i].off);
+        }
     }
     s->next = m->out, m->out = s;
     unlock(&m->l);
@@ -663,7 +678,7 @@ static void unlist(k_memory *m, k_saved *s) { k_saved **q = &m->out; while (*q !
 void k_forget_saved(k_memory *m, k_saved *s) {
     lock(&m->l);
     unlist(m, s);
-    for (int i = 0; i < s->n; i++) { drop(&s->r[i]); if (s->copy[i]) munmap(s->copy[i], s->r[i].len); }
+    for (int i = 0; i < s->n; i++) { drop(&s->r[i]); if (s->copy[i]) { munmap(s->copy[i], s->r[i].len); k_journal("unsaved", (uint64_t)s->copy[i], s->r[i].len, 0, "forgotten"); } }
     unlock(&m->l);
     free(s->r), free(s->copy), free(s);
 }
@@ -690,6 +705,7 @@ void k_restore_memory(k_memory *m, k_saved *s) {
         if (s->copy[i]) {
             if (mprotect((void *)r->at, r->len, PROT_READ | PROT_WRITE)) zero(r->at, r->len, PROT_READ | PROT_WRITE);
             k_port_copy_back(s->copy[i], r->at, r->len);
+            k_journal("unsaved", (uint64_t)s->copy[i], r->len, 0, "put back at %#llx for %s[%d]", (unsigned long long)r->at, s->owner->comm, s->owner->pid);
             if ((r->prot & 3) != 3 && DOWN(r->at + r->len) > UP(r->at)) mprotect((void *)UP(r->at), DOWN(r->at + r->len) - UP(r->at), (int)(r->prot & 3));
         } else if (!intact[i] && r->obj && !r->shared && r->off < ((const k_program *)r->obj)->code_size) {    /* code, and what is read-only beside it */
             const k_program *g = r->obj;

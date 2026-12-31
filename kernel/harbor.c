@@ -82,10 +82,12 @@ bool harbor_init(const char *system, const char *root, harbor_output o, void *us
                  *k_port_problem ? k_port_problem : "The thread slots it needs are not free.");
         return false;
     }
+    k_journal_open();
     k_port_addresses();
     k_rooms_keep();
     if (!k_files_init(system, root)) { snprintf(why, room, "The system's files are not complete."); return false; }
     if (!k_port_packs(system)) { snprintf(why, room, "The system's programs could not be opened."); return false; }
+    k_port_images("packs loaded");
     droidmony_identity(system);
     droidmony_chip(root);
     return k_files_whole(why, room);

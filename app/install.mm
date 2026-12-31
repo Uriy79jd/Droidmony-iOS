@@ -10,8 +10,13 @@
 #include <os/proc.h>
 #include <sys/stat.h>
 #include <copyfile.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
+#include <string>
+#include <vector>
 #include <exception>
 #include <mutex>
 #include "install.h"
@@ -248,14 +253,163 @@ static NSString *sign_files(NSArray<NSString *> *files, void (^say)(NSString *))
     return problem;
 }
 
-/* The stamp of a pack beside the data: its size and when it was last written, kept beside its copy in Frameworks. */
-static NSString *stamp_of(NSString *p) {
+static NSString *last_error(void) { const char *e = dlerror(); NSString *s = e ? @(e) : @"?"; return s.length > 600 ? [[s substringToIndex:600] stringByAppendingString:@"..."] : s; }
+
+/* ---- a pack's code signature, page by page, as the kernel will check it ----
+ * iOS checks each page of a signed file against its hash in the signature when the page is first read (also only read, from a mapping of
+ * any kind), and ends the app at once if they differ: SIGKILL, "Namespace CODESIGNING, Code 2, invalid page" (build 9, 7 s into each boot).
+ * So before a pack is loaded the first time, every page of it is hashed here the same way and compared; one that differs is signed again. */
+// ---- sigcheck core begin ----
+struct SigCheck {
+    bool parsed = false, info = false, info_matches = false;
+    uint64_t pages = 0, slots = 0, bad = 0, first_bad = UINT64_MAX, limit = 0, text_end = 0, size = 0;
+    uint32_t page = 0; int hash = 0, hash_size = 0, directories = 0;
+    std::string what;
+};
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static uint64_t be64(const uint8_t *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
+static void digest(int type, const void *d, size_t n, uint8_t out[64]) {
+    if (type == 1) CC_SHA1(d, (CC_LONG)n, out);
+    else if (type == 4) CC_SHA384(d, (CC_LONG)n, out);
+    else CC_SHA256(d, (CC_LONG)n, out);         /* 2, and 3 (SHA-256 cut to 20 bytes) */
+}
+/* pages: hash every page (else only read the signature); plist: the framework's Info.plist, whose hash the signature may hold (special slot 1) */
+static SigCheck check_signature_at(const char *path, const void *plist, size_t plist_n, bool pages) {
+    SigCheck c;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { c.what = std::string("cannot open: ") + strerror(errno); return c; }
+    struct stat st; fstat(fd, &st); c.size = (uint64_t)st.st_size;
+    std::vector<uint8_t> head(32768);
+    ssize_t got = pread(fd, head.data(), head.size(), 0);
+    uint32_t sig_off = 0, sig_size = 0;
+    if (got >= 32 && be32(head.data()) == 0xCFFAEDFE) {         /* MH_MAGIC_64 as it lies in the file, little-endian */
+        uint32_t ncmds, sizeofcmds; memcpy(&ncmds, &head[16], 4), memcpy(&sizeofcmds, &head[20], 4);
+        size_t at = 32;
+        for (uint32_t i = 0; i < ncmds && at + 8 <= (size_t)got; i++) {
+            uint32_t cmd, size; memcpy(&cmd, &head[at], 4), memcpy(&size, &head[at + 4], 4);
+            if (size < 8) break;
+            if (cmd == 0x19 && at + 72 <= (size_t)got && !memcmp(&head[at + 8], "__TEXT", 7)) { uint64_t off, fsize; memcpy(&off, &head[at + 40], 8), memcpy(&fsize, &head[at + 48], 8); c.text_end = off + fsize; }
+            if (cmd == 0x1D && at + 16 <= (size_t)got) memcpy(&sig_off, &head[at + 8], 4), memcpy(&sig_size, &head[at + 12], 4);
+            at += size;
+        }
+    }
+    if (!sig_off || !sig_size || sig_size > (64u << 20) || (uint64_t)sig_off + sig_size > c.size) { close(fd); c.what = "no code signature"; return c; }
+    std::vector<uint8_t> sig(sig_size);
+    if (pread(fd, sig.data(), sig_size, sig_off) != (ssize_t)sig_size || be32(sig.data()) != 0xfade0cc0) { close(fd); c.what = "unreadable code signature"; return c; }
+    struct CD { uint32_t hash_off, slots, special; uint64_t limit; uint32_t page; int type, size; const uint8_t *d; };
+    std::vector<CD> cds;
+    uint32_t n = be32(&sig[8]);
+    for (uint32_t k = 0; k < n && 12 + 8 * k + 8 <= sig_size; k++) {
+        uint32_t type = be32(&sig[12 + 8 * k]), off = be32(&sig[16 + 8 * k]);
+        if ((type != 0 && (type < 0x1000 || type > 0x1004)) || off + 44 > sig_size || be32(&sig[off]) != 0xfade0c02) continue;
+        const uint8_t *d = &sig[off]; uint32_t len = be32(d + 4), version = be32(d + 8);
+        CD x = { be32(d + 16), be32(d + 28), be32(d + 24), be32(d + 32), d[39] ? 1u << d[39] : 0, d[37], d[36], d };
+        if (version >= 0x20300 && len >= 64 && be64(d + 56)) x.limit = be64(d + 56);
+        if (!x.page || x.size < 20 || x.size > 48 || off + (uint64_t)x.hash_off + (uint64_t)x.slots * x.size > sig_size || x.hash_off < (uint64_t)x.special * x.size) continue;
+        cds.push_back(x);
+    }
+    if (cds.empty()) { close(fd); c.what = "no code directory"; return c; }
+    c.parsed = true, c.directories = (int)cds.size();
+    const CD &p = cds[0];
+    c.page = p.page, c.hash = p.type, c.hash_size = p.size, c.limit = p.limit, c.slots = p.slots;
+    if (p.special >= 1) {
+        const uint8_t *slot = p.d + p.hash_off - p.size;
+        bool zero = true; for (int i = 0; i < p.size; i++) zero &= !slot[i];
+        c.info = !zero;
+        if (c.info && plist) { uint8_t h[64]; digest(p.type, plist, plist_n, h); c.info_matches = !memcmp(h, slot, (size_t)p.size); }
+    }
+    if (pages) {
+        uint64_t biggest = 0; for (const CD &x : cds) biggest = std::max(biggest, x.limit);
+        const uint64_t chunk = 8ull << 20;
+        std::vector<uint8_t> buf(chunk);
+        for (uint64_t at = 0; at < biggest; at += chunk) {
+            uint64_t want = std::min(chunk, biggest - at);
+            ssize_t r = pread(fd, buf.data(), want, (off_t)at);
+            if (r != (ssize_t)want) { c.what = "read failed"; c.bad++; break; }
+            for (const CD &x : cds) {
+                if (chunk % x.page) continue;
+                for (uint64_t o = 0; o < want && at + o < x.limit; o += x.page) {
+                    uint64_t i = (at + o) / x.page, len = std::min<uint64_t>(x.page, x.limit - (at + o));
+                    if (i >= x.slots) { c.bad++; if (c.first_bad == UINT64_MAX) c.first_bad = at + o; continue; }
+                    uint8_t h[64]; digest(x.type, &buf[o], (size_t)len, h);
+                    if (&x == &cds[0]) c.pages++;
+                    if (memcmp(h, x.d + x.hash_off + i * x.size, (size_t)x.size)) { c.bad++; if (c.first_bad == UINT64_MAX || at + o < c.first_bad) c.first_bad = at + o; }
+                }
+            }
+        }
+    }
+    close(fd);
+    char line[400];
+    snprintf(line, sizeof line, "%d code director%s, SHA type %d (%d bytes), pages of %u bytes, %llu slots, code limit %#llx (file %#llx, __TEXT ends %#llx)%s%s",
+             c.directories, c.directories == 1 ? "y" : "ies", c.hash, c.hash_size, c.page, (unsigned long long)c.slots, (unsigned long long)c.limit, (unsigned long long)c.size, (unsigned long long)c.text_end,
+             c.info ? (c.info_matches ? ", Info.plist matches" : ", Info.plist does not match") : ", no Info.plist in it", c.limit < c.text_end ? ", LIMIT BEFORE THE END OF __TEXT" : "");
+    c.what = line + (c.what.empty() ? "" : "; " + c.what);
+    return c;
+}
+// ---- sigcheck core end (test/sigcheck-test.sh compiles what is between the markers on Linux) ----
+static SigCheck check_signature(NSString *path, NSData *plist, bool pages) { return check_signature_at(path.fileSystemRepresentation, plist.bytes, plist.length, pages); }
+static bool whole(const SigCheck &c) { return c.parsed && !c.bad && c.limit >= c.text_end && (c.slots + 0ull) * c.page >= c.limit && c.slots * (uint64_t)c.page < c.limit + c.page; }
+
+/* ---- one file for each pack, with two names ----
+ * system/packN.dylib beside the data, which an update of the app in LiveContainer leaves alone, and Frameworks/packN.framework/packN in the
+ * app, the only place iOS loads it from (build 8: "code signature invalid" beside the data). Build 9 kept two files: a clone of the one beside
+ * the data, signed in Frameworks; but the signer writes a whole new file, so they shared nothing (build 9 on the iPhone: 7.0 GB free before,
+ * 2.6 GB after), and each update signed all of them again. Now the one in Frameworks is a hard link of the one beside the data, signed as a
+ * framework there once; its Info.plist and CodeResources are kept beside the data too, and put back after an update, so that the signature
+ * stays whole and nothing has to be signed again. Where a hard link cannot be made, two files as before. */
+static NSString *bundle_keep(int i, NSString *name) { return [[droidmony_system_folder() stringByAppendingPathComponent:@"pack-bundles"] stringByAppendingPathComponent:[NSString stringWithFormat:@"pack%d.%@", i, name]]; }
+static NSString *in_bundle(int i, NSString *name) { return [app_pack(i).stringByDeletingLastPathComponent stringByAppendingPathComponent:name]; }
+static NSData *bundle_info(int i) {
+    NSString *name = [NSString stringWithFormat:@"pack%d", i];
+    NSDictionary *info = @{ @"CFBundleExecutable": name, @"CFBundleIdentifier": [@"io.github.uriy79jd.droidmony." stringByAppendingString:name], @"CFBundleName": name,
+                            @"CFBundlePackageType": @"FMWK", @"CFBundleVersion": @"1", @"CFBundleShortVersionString": @"1.0", @"MinimumOSVersion": @"16.0", @"CFBundleSupportedPlatforms": @[ @"iPhoneOS" ] };
+    return [NSPropertyListSerialization dataWithPropertyList:info format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+}
+/* the framework's other files as they were when it was signed: kept beside the data, put back into a new Frameworks folder */
+static void bundle_files_save(int i) {
+    NSFileManager *m = NSFileManager.defaultManager;
+    [m createDirectoryAtPath:bundle_keep(i, @"x").stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in @[ @"Info.plist", @"_CodeSignature/CodeResources" ]) {
+        NSData *d = [NSData dataWithContentsOfFile:in_bundle(i, name)], *kept = [NSData dataWithContentsOfFile:bundle_keep(i, name.lastPathComponent)];
+        if (d && ![d isEqualToData:kept]) [d writeToFile:bundle_keep(i, name.lastPathComponent) atomically:YES];
+    }
+}
+static void bundle_files_put(int i) {
+    NSFileManager *m = NSFileManager.defaultManager;
+    NSString *dir = app_pack(i).stringByDeletingLastPathComponent;
+    [m createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    /* what was kept goes back; with nothing kept, what is there stays (build 9's), or a new Info.plist */
+    NSData *info = [NSData dataWithContentsOfFile:bundle_keep(i, @"Info.plist")] ?: [NSData dataWithContentsOfFile:in_bundle(i, @"Info.plist")] ?: bundle_info(i);
+    if (![[NSData dataWithContentsOfFile:in_bundle(i, @"Info.plist")] isEqualToData:info]) [info writeToFile:in_bundle(i, @"Info.plist") atomically:YES];
+    NSData *res = [NSData dataWithContentsOfFile:bundle_keep(i, @"CodeResources")];
+    if (res && ![[NSData dataWithContentsOfFile:in_bundle(i, @"_CodeSignature/CodeResources")] isEqualToData:res]) {
+        [m createDirectoryAtPath:[dir stringByAppendingPathComponent:@"_CodeSignature"] withIntermediateDirectories:YES attributes:nil error:nil];
+        [res writeToFile:in_bundle(i, @"_CodeSignature/CodeResources") atomically:YES];
+    }
+    unlink(in_bundle(i, @"source").fileSystemRepresentation);       /* build 9's stamp, written after signing: not part of the framework */
+    bundle_files_save(i);
+}
+/* packs whose every page was found to match its signature: inode, size, time written (a file that changed is checked again) */
+/* there when a pack that was a hard link of the one beside the data did not load and loaded once signed as a file of its own: no links here */
+static NSString *no_links_file(void) { return [droidmony_system_folder() stringByAppendingPathComponent:@"pack-bundles/no-links"]; }
+static NSString *checked_file(void) { return [droidmony_system_folder() stringByAppendingPathComponent:@"pack-bundles/checked"]; }
+static NSString *identity_of(NSString *p) {
     struct stat s;
     if (stat(p.fileSystemRepresentation, &s)) return @"";
-    return [NSString stringWithFormat:@"%lld %ld.%09ld", (long long)s.st_size, (long)s.st_mtimespec.tv_sec, (long)s.st_mtimespec.tv_nsec];
+    return [NSString stringWithFormat:@"%llu %lld %ld.%09ld", (unsigned long long)s.st_ino, (long long)s.st_size, (long)s.st_mtimespec.tv_sec, (long)s.st_mtimespec.tv_nsec];
 }
-static NSString *stamp_file(int i) { return [app_pack(i).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"source"]; }
-static NSString *last_error(void) { const char *e = dlerror(); NSString *s = e ? @(e) : @"?"; return s.length > 600 ? [[s substringToIndex:600] stringByAppendingString:@"..."] : s; }
+static bool same_file(NSString *a, NSString *b) {
+    struct stat x, y;
+    return !stat(a.fileSystemRepresentation, &x) && !stat(b.fileSystemRepresentation, &y) && x.st_ino == y.st_ino && x.st_dev == y.st_dev;
+}
+/* the one beside the data becomes another name of the one in Frameworks */
+static bool relink(int i) {
+    NSString *tmp = [data_pack(i) stringByAppendingString:@".link"];
+    unlink(tmp.fileSystemRepresentation);
+    if (link(app_pack(i).fileSystemRepresentation, tmp.fileSystemRepresentation)) return false;
+    if (rename(tmp.fileSystemRepresentation, data_pack(i).fileSystemRepresentation)) { unlink(tmp.fileSystemRepresentation); return false; }
+    return true;
+}
 
 NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
     NSFileManager *m = NSFileManager.defaultManager;
@@ -276,42 +430,137 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
         }
         return droidmony_system_folder();
     }
-    /* a copy in Frameworks for each pack that has none, or one of another pack beside the data */
-    NSMutableArray<NSString *> *fresh = [NSMutableArray new]; NSMutableArray<NSNumber *> *which = [NSMutableArray new];
+    CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+    [m createDirectoryAtPath:checked_file().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    /* 1. a name in Frameworks for each pack */
+    std::vector<bool> sign(n), separate(n), join(n);
+    int linked = 0, kept = 0, cloned = 0;
+    const bool links = ![m fileExistsAtPath:no_links_file()];
     for (int i = 0; i < n; i++) {
-        NSString *s = stamp_of(data_pack(i)), *had = [NSString stringWithContentsOfFile:stamp_file(i) encoding:NSUTF8StringEncoding error:nil];
-        if ([m fileExistsAtPath:app_pack(i)] && [had isEqualToString:s]) continue;
-        NSString *name = [NSString stringWithFormat:@"pack%d", i], *dir = app_pack(i).stringByDeletingLastPathComponent;
+        NSString *dir = app_pack(i).stringByDeletingLastPathComponent;
+        if (same_file(app_pack(i), data_pack(i))) { bundle_files_put(i); kept++; continue; }
+        if ([m fileExistsAtPath:app_pack(i)]) {
+            /* a signed copy of its own (build 9's, or where links do not work): still made of the one beside the data as it is now? Build 9 kept
+             * its stamp (size, time written) in the framework as "source"; this build keeps it beside the data */
+            bool current;
+            if ([m fileExistsAtPath:in_bundle(i, @"source")]) {
+                struct stat d; NSString *had = [NSString stringWithContentsOfFile:in_bundle(i, @"source") encoding:NSUTF8StringEncoding error:nil];
+                current = !stat(data_pack(i).fileSystemRepresentation, &d) && [had isEqualToString:[NSString stringWithFormat:@"%lld %ld.%09ld", (long long)d.st_size, (long)d.st_mtimespec.tv_sec, (long)d.st_mtimespec.tv_nsec]];
+            } else current = [[NSString stringWithContentsOfFile:bundle_keep(i, @"source") encoding:NSUTF8StringEncoding error:nil] isEqualToString:identity_of(data_pack(i))];
+            if (current) {
+                /* it becomes the only file once every page of it has been checked and it has loaded (step 4) */
+                bundle_files_put(i); kept++;
+                join[i] = links, separate[i] = !links;
+                if (!links) [identity_of(data_pack(i)) writeToFile:bundle_keep(i, @"source") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                continue;
+            }
+        }
         [m removeItemAtPath:dir error:nil];
         [m createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSDictionary *info = @{ @"CFBundleExecutable": name, @"CFBundleIdentifier": [@"io.github.uriy79jd.droidmony." stringByAppendingString:name], @"CFBundleName": name,
-                                @"CFBundlePackageType": @"FMWK", @"CFBundleVersion": @"1", @"CFBundleShortVersionString": @"1.0", @"MinimumOSVersion": @"16.0", @"CFBundleSupportedPlatforms": @[ @"iPhoneOS" ] };
-        [info writeToFile:[dir stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
-        if (!clone(data_pack(i), app_pack(i))) { *why = [NSString stringWithFormat:@"cannot copy %@ into the app (%s); is the storage full?", name, strerror(errno)]; return nil; }
-        chmod(app_pack(i).fileSystemRepresentation, 0755);
-        [fresh addObject:app_pack(i)], [which addObject:@(i)];
+        bundle_files_put(i);
+        if (links && !link(data_pack(i).fileSystemRepresentation, app_pack(i).fileSystemRepresentation)) {
+            linked++;
+            /* not signed at all, or signed for another Info.plist: once more, here (one signed without an Info.plist, as the copies of build 9
+             * were, loads from here as it is) */
+            SigCheck c = check_signature(app_pack(i), [NSData dataWithContentsOfFile:in_bundle(i, @"Info.plist")], false);
+            if (!c.parsed || (c.info && !c.info_matches)) sign[i] = true, join[i] = true;
+        } else {
+            int e = links ? errno : EPERM;
+            if (!clone(data_pack(i), app_pack(i))) { *why = [NSString stringWithFormat:@"cannot put pack%d into the app (%s); is the storage full?", i, strerror(errno)]; return nil; }
+            chmod(app_pack(i).fileSystemRepresentation, 0755);
+            if (!cloned++) say([NSString stringWithFormat:@"harbor: %@: the programs are copied and signed in the app's Frameworks, as build 9 did", links ? [NSString stringWithFormat:@"a hard link into the app's Frameworks was refused (%s)", strerror(e)] : @"hard links did not load here before"]);
+            sign[i] = true, separate[i] = true;
+            [identity_of(data_pack(i)) writeToFile:bundle_keep(i, @"source") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
     }
+    say([NSString stringWithFormat:@"harbor: HarmonyOS' %d programs: %d already in the app's Frameworks, %d linked there now, %d copied", n, kept, linked, cloned]);
+    NSMutableArray<NSString *> *fresh = [NSMutableArray new];
+    for (int i = 0; i < n; i++) if (sign[i]) [fresh addObject:app_pack(i)];
     if (fresh.count) {
-        say([NSString stringWithFormat:@"harbor: %lu of %d programs put into the app's Frameworks (after an update, or the first start): signing them there", (unsigned long)fresh.count, n]);
+        say([NSString stringWithFormat:@"harbor: signing %lu of %d programs in the app's Frameworks", (unsigned long)fresh.count, n]);
         NSString *problem = sign_files(fresh, say);
         if (problem) {
             *why = [NSString stringWithFormat:@"HarmonyOS' programs could not be signed on this phone: %@.\n\nOpen LiveContainer, hold Harbor, open its settings and tap \"Force Sign\", then start Harbor again. Or enable JIT for LiveContainer (StikDebug or SideStore).", problem];
             droidmony_set_install_state([NSString stringWithFormat:@"installed; signing failed: %@", problem]);
             return nil;
         }
-        for (NSNumber *k in which) [stamp_of(data_pack(k.intValue)) writeToFile:stamp_file(k.intValue) atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        for (int i = 0; i < n; i++) if (sign[i]) bundle_files_save(i);
     }
+    /* 2. every page of each pack against its signature, once for each file (iOS ends the app over a page that differs, at the moment it is read) */
+    NSMutableDictionary<NSString *, NSString *> *checked = [NSMutableDictionary new];
+    for (NSString *line in [[NSString stringWithContentsOfFile:checked_file() encoding:NSUTF8StringEncoding error:nil] ?: @"" componentsSeparatedByString:@"\n"]) {
+        NSRange r = [line rangeOfString:@" "]; if (r.location != NSNotFound) checked[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 1];
+    }
+    std::vector<int> todo;
+    for (int i = 0; i < n; i++) if (![checked[@(i).stringValue] isEqualToString:identity_of(app_pack(i))]) todo.push_back(i);
+    if (!todo.empty()) {
+        say([NSString stringWithFormat:@"harbor: checking every page of %zu programs against their signatures (once)", todo.size()]);
+        for (int round = 0; round < 2 && !todo.empty(); round++) {
+            std::vector<SigCheck> res(todo.size());
+            SigCheck *out = res.data(); const int *which = todo.data();
+            dispatch_apply(todo.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+                @autoreleasepool { out[k] = check_signature(app_pack(which[k]), [NSData dataWithContentsOfFile:in_bundle(which[k], @"Info.plist")], true); }
+            });
+            std::vector<int> bad;
+            for (size_t k = 0; k < todo.size(); k++) {
+                int i = todo[k]; const SigCheck &c = res[k];
+                say([NSString stringWithFormat:@"harbor: pack%d: %@%llu pages, %llu differ%@", i, @(c.what.c_str()), (unsigned long long)c.pages, (unsigned long long)c.bad,
+                     c.bad ? [NSString stringWithFormat:@" (the first at %#llx)", (unsigned long long)c.first_bad] : @""]);
+                if (whole(c)) checked[@(i).stringValue] = identity_of(app_pack(i)); else bad.push_back(i);
+            }
+            if (bad.empty()) break;
+            if (round) {
+                *why = [NSString stringWithFormat:@"pack%d's signature does not match its contents, also after signing it again (iOS would end Harbor the moment HarmonyOS reads such a page). Try \"Force Sign\" in LiveContainer.", bad[0]];
+                return nil;
+            }
+            NSMutableArray *again = [NSMutableArray new]; for (int i : bad) { [again addObject:app_pack(i)]; join[i] = !separate[i]; }
+            say([NSString stringWithFormat:@"harbor: %zu programs differ from their signatures: signing them again", bad.size()]);
+            NSString *problem = sign_files(again, say);
+            if (problem) { *why = [NSString stringWithFormat:@"HarmonyOS' programs could not be signed again: %@", problem]; return nil; }
+            for (int i : bad) bundle_files_save(i);
+            todo = bad;
+        }
+    }
+    /* 3. loaded, each said with where it comes from */
     for (int i = 0; i < n; i++) {
-        if (dlopen(app_pack(i).fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) continue;
+        CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        void *h = dlopen(app_pack(i).fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        if (h) { say([NSString stringWithFormat:@"harbor: pack%d loads (%.0f ms) from %@", i, (CFAbsoluteTimeGetCurrent() - t) * 1000, [app_pack(i) substringFromIndex:[droidmony_bundle_path() stringByDeletingLastPathComponent].length]]); continue; }
         NSString *first = last_error();
-        /* signed by someone else since (LiveContainer's Force Sign is fine too), or a copy gone bad: signed once more, all of them */
-        say([NSString stringWithFormat:@"harbor: pack%d does not load from the app (%@): signing all of them again", i, first]);
-        NSMutableArray *all = [NSMutableArray new]; for (int k = 0; k < n; k++) [all addObject:app_pack(k)];
+        /* signed by someone else since (LiveContainer's Force Sign is fine too), or a copy gone bad: signed once more, all of them, each a file
+         * of its own (a pack that was a hard link and did not load: no links from now on, so that this does not come back at every start) */
+        bool was_link = same_file(app_pack(i), data_pack(i));
+        say([NSString stringWithFormat:@"harbor: pack%d does not load from the app%@ (%@): signing all of them again", i, was_link ? @" as a hard link of the one beside the data" : @"", first]);
+        if (was_link) [@"a pack linked into Frameworks did not load\n" writeToFile:no_links_file() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSMutableArray *all = [NSMutableArray new];
+        for (int k = 0; k < n; k++) {
+            [all addObject:app_pack(k)];
+            join[k] = !was_link && !separate[k];
+            if (was_link) separate[k] = true;
+        }
         NSString *problem = sign_files(all, say);
+        for (int k = 0; k < n; k++) { bundle_files_save(k); if (was_link) [identity_of(data_pack(k)) writeToFile:bundle_keep(k, @"source") atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
         if (!problem && dlopen(app_pack(i).fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) continue;
         *why = [NSString stringWithFormat:@"Signed, but pack%d still does not load: %@. Try \"Force Sign\" in LiveContainer.", i, problem ?: last_error()];
         return nil;
     }
+    /* 4. one file for each pack: the one beside the data is now a name of the signed one that loaded (frees the second copy) */
+    int joined = 0;
+    for (int i = 0; i < n; i++) if (join[i] && !separate[i] && !same_file(app_pack(i), data_pack(i))) {
+        if (relink(i)) joined++;
+        else {
+            say([NSString stringWithFormat:@"harbor: pack%d: the one beside the data stays a file of its own (%s)", i, strerror(errno)]);
+            [identity_of(data_pack(i)) writeToFile:bundle_keep(i, @"source") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
+    NSMutableString *list = [NSMutableString new];
+    for (int i = 0; i < n; i++) {                   /* a hard link keeps the inode and the times; a pack signed again since its check is checked at the next start */
+        NSString *now = identity_of(app_pack(i));
+        if ([checked[@(i).stringValue] isEqualToString:now]) [list appendFormat:@"%d %@\n", i, now];
+    }
+    [list writeToFile:checked_file() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (joined) say([NSString stringWithFormat:@"harbor: %d programs are one file now instead of two (beside the data and in the app)", joined]);
+    say([NSString stringWithFormat:@"harbor: programs ready in %.1f s", CFAbsoluteTimeGetCurrent() - began]);
     return frameworks();
 }
 

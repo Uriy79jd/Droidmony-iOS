@@ -58,6 +58,20 @@ own dyld hooks are not path-dependent). So each start (`droidmony_ready_programs
 (`copyfile(COPYFILE_CLONE)`: APFS shares the blocks, so it costs only the new signature), signed there; a `source` file beside it holds the
 size and mtime of the pack beside the data, and a missing or stale copy is made again. After an app update that takes about a minute, with no
 download. The kernel (`kernel/port_apple.c`) takes `HARBOR_FRAMEWORKS` first. Under JIT the packs beside the data are loaded unsigned.
+Since build 10 each pack is **one file with two names**: `system/packN.dylib` and a hard link `Frameworks/packN.framework/packN` (same inode).
+Build 9's clones did not share blocks after signing (the signer writes a new file: Ren's free storage fell from 7.0 GB to 2.6 GB) and each
+update signed all packs again. Now: a pack missing from Frameworks (after an update) is linked there, the framework's `Info.plist` and
+`_CodeSignature/CodeResources` are put back from `system/pack-bundles/` (kept from when it was signed), and it is signed only if it has no
+signature or one for another Info.plist; a pack signed in Frameworks becomes a new inode (copy + sign + rename) and the name beside the data is
+pointed at it after it loaded (`link` to `packN.dylib.link`, `rename` over). Build 9's existing copies (stamp `source` still matching) are checked
+and then become the only file, which frees the duplicate. If a linked pack does not load, everything is signed again as separate files and
+`system/pack-bundles/no-links` makes later starts copy as build 9 did; if `link()` is refused, likewise copies. Before a pack is loaded the first
+time, every page is hashed as the kernel will (`check_signature_at`, CommonCrypto; page size, hash type, code limit read from the CodeDirectory)
+and compared with the signature; a pack that differs is signed again, and refused with a message if it still differs (iOS kills the process the
+moment a page that differs from its hash is read: "Namespace CODESIGNING, Code 2, invalid page"). Checked files are listed in
+`system/pack-bundles/checked` (inode, size, mtime). Each pack's load is logged with its address ranges and signature (kernel and app).
+`test/sigcheck-test.sh` runs the page check on Linux against zig-signed Mach-O files.
+
 Build 8 moved its packs into Frameworks only: build 9 clones them back beside the data when it finds them there (not after an update, which
 removed them), and it also takes `packN.framework` folders or `packN.dylib` files put by hand (Files app) into the system folder or the app's
 `Documents`. Build 7 wrote the packs into the app's own bundle, `Droidmony.app/Frameworks/packN.framework/packN`,
@@ -221,5 +235,11 @@ Since build 9:
 - `app/metrics.m`: MetricKit's records of ends of the process (exception type, signal, termination reason, e.g. "Namespace CODESIGNING" or
   jetsam counts) go to `ios-diagnostics.txt` and the report ("What iOS recorded");
 - exit() is written down as a stage;
+- since build 10, for an address in such a record: `kernel/journal.c` writes every mapping the kernel makes for programs (code from a pack,
+  data from data.bin, files, fork's saved copies with where they lie, unmaps) into `journal-N.bin` (a 24 MB ring in a shared file mapping,
+  so it survives SIGKILL), and `k_port_images` the loaded images with their segments into `journal-N.txt`; the last three runs are kept
+  (`journalSlot`). `app/metrics.m` looks the faulting address and the blamed thread's top frames up in the journals of earlier runs and
+  prints what was there (which program, pack and offset, data.bin offset, saved copy of which region); the blamed thread's stack now comes
+  first, with binary names (build 9's report showed only the main thread, idle in its run loop);
 - the full report leaves out repeats (same line again, hilog's "Can't connect to server", jemalloc notes, the SELinux class message) and,
   when still over 1 MB, the middle of the log instead of its end.
