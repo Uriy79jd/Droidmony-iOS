@@ -34,6 +34,8 @@ void harbor_sample(void);                    /* looks at what every busy thread 
 void harbor_sampled(char *text, size_t room);
 void harbor_uses(char *text, size_t room);  /* what the address space goes to */
 void harbor_refused(char *text, size_t room);        /* memory to run code that no signed pack holds, refused (kernel/mem.c) */
+void harbor_short_lives(char *text, size_t room);    /* copies (apps from appspawn) that ended within 3 s: names, counts, their last calls (kernel/proc.c) */
+void harbor_app_log(char *text, size_t room);        /* what apps said to the log: the first and the last lines (kernel/harbor.c) */
 void harbor_missing(char *text, size_t room);        /* what programs asked for that the kernel does not know */
 
 /* The phone. */

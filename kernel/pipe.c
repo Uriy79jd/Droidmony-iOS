@@ -92,7 +92,9 @@ static void show_log(const k_process *from, const char *d, size_t n) {
             else if (o && text[o - 1] != ' ') text[o++] = ' ';
         }
         text[o] = 0;
-        k_say("log %s[%d] %c ?: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], text);
+        char line[1100]; snprintf(line, sizeof line, "log %s[%d] %c ?: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], text);
+        k_say("%s", line);
+        if (from->fresh) k_app_said(from, line);
         return;
     }
     if (32 + tag <= n && d[32 + tag - 1] == 0 && (28 + tag > n || d[28 + tag - 1] != 0)) at = 32;
@@ -103,7 +105,9 @@ static void show_log(const k_process *from, const char *d, size_t n) {
         else if (o && text[o - 1] != ' ') text[o++] = ' ';
     }
     text[o] = 0;
-    k_say("log %s[%d] %c %.*s: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], (int)tag - 1, d + at, text);
+    char line[1100]; snprintf(line, sizeof line, "log %s[%d] %c %.*s: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], (int)tag - 1, d + at, text);
+    k_say("%s", line);
+    if (from->fresh) k_app_said(from, line);
 }
 
 static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_t nv, k_file **files, int nfile, const int32_t *cred, bool wait, bool quiet) {

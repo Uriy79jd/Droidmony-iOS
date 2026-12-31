@@ -49,6 +49,26 @@ void k_refused(const char *what) {
     unlock(&refused_l);
     if (new) k_say("refused to run unconverted code: %s (asked by %s; without JIT iOS would end the app over it)", what, who);
 }
+/* What apps (copies of appspawn running no program of their own) tell the log: the first 120 lines and the last 120, kept for the report, since
+ * the middle of the log is cut out of a long one and an app's first words are what tell why it could not start. */
+static char app_first[120][240], app_last[120][240]; static int app_first_n, app_last_n; static k_lock app_l = K_LOCK_INIT;
+void k_app_said(const k_process *from, const char *line) {
+    (void)from;
+    char t[24]; snprintf(t, sizeof t, "[%.3f] ", (double)k_now() / 1e9);
+    lock(&app_l);
+    if (app_first_n < 120) snprintf(app_first[app_first_n++], 240, "%s%s", t, line);
+    else snprintf(app_last[app_last_n++ % 120], 240, "%s%s", t, line);
+    unlock(&app_l);
+}
+void harbor_app_log(char *text, size_t room) {
+    size_t at = 0; *text = 0;
+    lock(&app_l);
+    for (int i = 0; i < app_first_n && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s\n", app_first[i]);
+    if (app_last_n > 120 && at < room) at += (size_t)snprintf(text + at, room - at, "[... %d lines ...]\n", app_last_n - 120);
+    for (int i = app_last_n > 120 ? app_last_n - 120 : 0; i < app_last_n && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s\n", app_last[i % 120]);
+    unlock(&app_l);
+    if (!app_first_n) snprintf(text, room, "nothing\n");
+}
 void harbor_refused(char *text, size_t room) {
     size_t at = 0; *text = 0;
     lock(&refused_l);

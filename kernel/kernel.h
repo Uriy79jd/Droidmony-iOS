@@ -281,6 +281,12 @@ struct k_process {
     k_timer alarm; uint64_t alarm_every;
     struct { k_timer t; bool used; int sig, tid; uint64_t value, every; k_process *p; } timers[32];
     struct k_binder *binders[4];
+    /* proc.c, for finding why a copy ends at once (build 12: appspawn's ohos.sceneboard, settingsdata and location ended with status 0
+     * ~85 ms after each fork, thousands of times, and said nothing): fresh = copied by fork and running no program of its own (an app from
+     * appspawn); while fresh and young, its last calls; where it called exit */
+    bool fresh;
+    struct k_call_note { uint32_t nr; int tid; uint32_t ms; int64_t r; uint64_t a[3]; char path[48]; } notes[32]; _Atomic int note_n;
+    char *exit_where;
     k_process *next;
 };
 extern k_lock k_tasks;
@@ -295,6 +301,9 @@ void k_exit_process(k_process *p, int status);              /* with k_tasks held
 typedef struct { int pid, uid, status; } k_ended;
 int64_t k_wait(int pid, int options, k_ended *out);
 int64_t k_exit_thread(int status);
+void k_note_call(k_thread *t, uint64_t nr, int64_t r);   /* proc.c: a fresh copy's calls, and where it ends */
+void k_note_exit(k_thread *t);
+void k_app_said(const k_process *from, const char *line);   /* harbor.c: what apps (fresh copies) tell the log, for the report */
 int k_task_id(void);
 int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value);
 void k_signal_process(k_process *p, int sig, const int64_t info[4]);     /* with k_tasks held */

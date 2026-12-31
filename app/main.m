@@ -227,14 +227,15 @@ static NSString *middle_cut(NSString *t, NSUInteger room) {
     return [NSString stringWithFormat:@"%@\n[... %lu KB of the log left out here ...]\n%@", [t substringToIndex:head], (unsigned long)((t.length - head - tail) >> 10), [t substringFromIndex:t.length - tail]];
 }
 
-static _Atomic uint64_t pictures; static CFAbsoluteTime last_picture;
+static _Atomic uint64_t pictures; static CFAbsoluteTime last_picture; static int last_lit = -1;      /* of 100 points of the last picture, how many were not black */
 static char busy[24][400]; static int busy_at;
 /* How things stand. Programs wait while the kernel is asked, so this is done every ten seconds and for a report, and not on the slow cores. */
 static void note(void) {
     static os_unfair_lock one = OS_UNFAIR_LOCK_INIT; os_unfair_lock_lock(&one);
     uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    static char list[NOTES / 2], missing[NOTES / 8], uses[4096], sampled[16384], refused[4096];
+    static char list[NOTES / 2], missing[NOTES / 8], uses[4096], sampled[16384], refused[4096], shorts[16384], apps[24576];
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
+    harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n)) memset(&v, 0, sizeof v);
@@ -243,9 +244,9 @@ static void note(void) {
     for (int i = 0; i < 24; i++) { const char *b = busy[(busy_at + i) % 24]; if (*b) w += (size_t)snprintf(who + w, sizeof who - w, "%s\n", b); }
     double took = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1e6;
     double drawn[3]; harbor_drawing(drawn);
-    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT)\n%s\nAsked for but not there\n%s",
+    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT)\n%s\nPrograms that ended at once (copies by fork with no program of their own, as appspawn's apps, ended within 3 s)\n%s\nWhat apps said (copies of appspawn: the first and the last lines)\n%s\nAsked for but not there\n%s",
              CFAbsoluteTimeGetCurrent() - began, harbor_running(), (unsigned long long)pictures, CFAbsoluteTimeGetCurrent() - last_picture, drawn[0], drawn[1], drawn[2], (unsigned long long)v.phys_footprint >> 20, os_proc_available_memory() >> 20, (unsigned long long)m[0] >> 20, (unsigned long long)m[1] >> 20,
-             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, took, who, sampled, uses, list, refused, missing);
+             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, took, who, sampled, uses, list, refused, shorts, apps, missing);
     memcpy(now->notes, next, sizeof next);
     os_unfair_lock_unlock(&one);
 }
@@ -378,6 +379,14 @@ DROIDMONY_CLASS(Screen) @interface Screen : UIView
     harbor_frame f;
     if (!harbor_frame_get(&f, self.shown)) return;
     self.shown = f.number, pictures = f.number, last_picture = CFAbsoluteTimeGetCurrent();
+    /* Build 12 showed 2 pictures in 5 minutes and Ren saw black: each of the first 12 pictures, then every 600th, goes into the log with how
+     * much of it is not black (100 points looked at) and whether the start animation still covers it. */
+    if (f.pixels && f.width >= 20 && f.height >= 20) {
+        int lit = 0;
+        for (int y = f.height / 20; y < f.height; y += f.height / 10) for (int x = f.width / 20; x < f.width; x += f.width / 10) if (*(const uint32_t *)((const char *)f.pixels + y * f.stride + x * 4) & 0xFFFFFF) lit++;
+        last_lit = lit;
+        if (f.number <= 12 || f.number % 600 == 0) say([NSString stringWithFormat:@"harbor: picture %llu from HarmonyOS, %dx%d, %d of 100 points not black%@", (unsigned long long)f.number, f.width, f.height, lit, self.alive || lit ? @"" : @" (the start animation stays until one is not black)"]);
+    }
     if (f.pixels && !self.alive)
         for (int y = f.height / 20; y < f.height && !self.alive; y += f.height / 10) for (int x = f.width / 20; x < f.width; x += f.width / 10) if (*(const uint32_t *)((const char *)f.pixels + y * f.stride + x * 4) & 0xFFFFFF) { self.alive = true; break; }
     if (f.pixels) {
@@ -488,7 +497,7 @@ DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
 /* ---- the one view controller ---- */
 DROIDMONY_CLASS(Main) @interface Main : UIViewController
 @end
-@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing; UIButton *gear, *copyButton, *lastButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
+@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing, *waiting; UIButton *gear, *copyButton, *lastButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return !(bar_top || bar_bottom); }
 /* Full screen: HarmonyOS' swipes from the edges come first (iOS' need a second swipe). With bars: iOS' own, at once, in the bars. */
@@ -529,6 +538,12 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     copyButton.accessibilityLabel = @"Copy Report";
     [copyButton addTarget:self action:@selector(copyNow) forControlEvents:UIControlEventTouchUpInside];
     [v addSubview:copyButton];
+    /* Build 12: HarmonyOS ran 5 minutes, showed 2 pictures, and Ren saw a black screen with nothing on it. When the last picture is black
+     * and old, a line says that HarmonyOS runs and has not drawn yet (the start animation is gone once a picture was not black). */
+    waiting = [UILabel new];
+    waiting.numberOfLines = 0, waiting.textAlignment = NSTextAlignmentCenter, waiting.hidden = YES;
+    waiting.textColor = [UIColor colorWithWhite:0.75 alpha:1], waiting.font = [UIFont systemFontOfSize:14];
+    [v addSubview:waiting];
     /* After a run that ended unexpectedly: HarmonyOS starts again at once, and its report stays one tap away until HarmonyOS draws. */
     UIButtonConfiguration *lc = UIButtonConfiguration.grayButtonConfiguration;
     lc.title = @"Report of the last run", lc.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"], lc.imagePadding = 6, lc.buttonSize = UIButtonConfigurationSizeSmall;
@@ -578,9 +593,11 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     [copyButton sizeToFit];
     copyButton.center = CGPointMake(CGRectGetMidX(b), b.size.height - s.bottom - 30);
     installing.frame = CGRectMake(16, b.size.height - s.bottom - 210, b.size.width - 32, 150);
+    waiting.frame = CGRectMake(24, CGRectGetMidY(b) - 60, b.size.width - 48, 120);
     [lastButton sizeToFit];
     lastButton.center = CGPointMake(CGRectGetMidX(b), copyButton.center.y - 48);
     [self.view bringSubviewToFront:installing];
+    [self.view bringSubviewToFront:waiting];
     [self.view bringSubviewToFront:copyButton];
     [self.view bringSubviewToFront:lastButton];
     crash.frame = b;
@@ -780,6 +797,10 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     static int seconds;
     /* A screen that has stayed black: the button comes back. */
     if (copyButton.hidden && CFAbsoluteTimeGetCurrent() - last_picture > 75) copyButton.hidden = NO, copyButton.alpha = 1;
+    double quiet = CFAbsoluteTimeGetCurrent() - last_picture;
+    bool show = !splash && now->state == 1 && pictures > 0 && last_lit == 0 && quiet > 20;
+    if (show) waiting.text = [NSString stringWithFormat:@"HarmonyOS is running (%d programs), but has not drawn its screen for %.0f s.\nCopy Report tells what it is waiting for.", harbor_running(), quiet];
+    if (waiting.hidden == show) waiting.hidden = !show;
     if (now->state && ++seconds % 5 == 0) {
         bool whole = seconds % 10 == 0; int at = busy_at;
         busy_at = (at + 1) % 24;

@@ -75,8 +75,8 @@ static int64_t misc(uint64_t nr, const uint64_t *a, k_thread *t) {
     case 90: { uint32_t *d = (uint32_t *)a[1]; if (((uint32_t *)a[0])[0] != 0x20080522) ((uint32_t *)a[0])[0] = 0x20080522; if (d) { for (int i = 0; i < 2; i++) for (int k = 0; k < 3; k++) d[i * 3 + k] = (uint32_t)(p->caps >> 32 * i); } return 0; }
     case 91: { const uint32_t *d = (uint32_t *)a[1]; p->caps = d[1] | (uint64_t)d[4] << 32; return 0; }
     case 92: return 0;
-    case 93: return k_exit_thread((int)a[0]);
-    case 94: lock(&k_tasks); k_exit_process(p, ((int)a[0] & 255) << 8); unlock(&k_tasks); return 0;
+    case 93: if (p->fresh && p->nthreads == 1) k_note_exit(t); return k_exit_thread((int)a[0]);
+    case 94: if (p->fresh) k_note_exit(t); lock(&k_tasks); k_exit_process(p, ((int)a[0] & 255) << 8); unlock(&k_tasks); return 0;
     case 95: {                              /* waitid */
         k_ended e = { 0 };
         r = k_wait(a[0] == 0 ? -1 : a[0] == 2 ? -(int)a[1] : (int)a[1], (int)a[3], &e);
@@ -311,6 +311,7 @@ int k_syscall(k_thread *t) {
     }
     t->bad_address = NULL;
     k_process *p = t->proc;
+    if (p->fresh) k_note_call(t, nr, r);
     bool watched = k_trace_name && (!strncmp(k_trace_name, t->name, 15) || !strncmp(k_trace_name, p->comm, 15));
     if ((k_verbose > 1 || watched) && nr != 98 && nr != 113 && nr != 64) k_say("%s[%d/%d] call %llu(%#llx, %#llx, %#llx, %#llx) = %lld", p->comm, p->pid, t->tid, (unsigned long long)nr, (unsigned long long)t->x0, (unsigned long long)t->r.x[1], (unsigned long long)t->r.x[2], (unsigned long long)t->r.x[3], (long long)r);
     if (watched && (nr == 56 || nr == 48 || nr == 79 || nr == 78 || nr == 34 || nr == 35 || nr == 439)) {     /* the path too */

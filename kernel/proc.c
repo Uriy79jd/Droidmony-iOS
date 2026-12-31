@@ -398,7 +398,7 @@ void k_first(void) {                        /* where a thread starts, on its own
     k_host_leave();
 }
 
-static void free_process(k_process *p) { free(p->exe), free(p->cmdline), free(p->fd), free(p->cloexec), free(p); }
+static void free_process(k_process *p) { free(p->exe), free(p->cmdline), free(p->fd), free(p->cloexec), free(p->exit_where), free(p); }
 
 k_process *k_process_new(k_process *from) {
     k_process *p = calloc(1, sizeof *p);
@@ -451,6 +451,7 @@ int64_t k_clone(k_thread *t) {
     k_saved *saved = NULL;
     if (!thread) {
         c = n->proc = k_process_new(p);
+        c->fresh = true;
         if (flags & 0x20000) k_names_use(c, k_names_copy(p->names));
         c->mem = p->mem;
         atomic_fetch_add(&p->mem->refs, 1);
@@ -637,7 +638,7 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
     k_share_leave(p);
     if (old) k_memory_put(old);
     release(p);
-    p->replaced = true;
+    p->replaced = true, p->fresh = false;
     if (k_verbose) k_say("%s[%d] runs %s", p->comm, p->pid, first);
     return 0;
 }
@@ -673,6 +674,113 @@ int k_start(k_process *p, const char *path, char *const *argv, char *const *envp
     return p->pid;
 }
 
+/* ---- copies that end at once ----
+ * Build 12 on the iPhone: appspawn's children for ohos.sceneboard, settingsdata and location ended with status 0 about 85 ms after each fork,
+ * thousands of times, said nothing to the log, and the screen stayed black. appspawn's child ends that way when a step of its setup fails (it
+ * tells appspawn the error and exits 0). So for a copy that runs no program of its own (fresh), during its first seconds, the kernel keeps
+ * its last calls, and where it called exit; when it ends within 3 s, the first three times for each name and every 200th after, the log and the
+ * report ("Programs that ended at once") get them. */
+static uint64_t path_arg(uint64_t nr, k_thread *t) {
+    switch (nr) {
+    case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 39: case 41: case 49: case 51: case 221: return t->x0;
+    case 33: case 34: case 35: case 37: case 38: case 40: case 48: case 53: case 54: case 56: case 78: case 79: case 276: case 439: return t->r.x[1];
+    default: return 0;
+    }
+}
+void k_note_call(k_thread *t, uint64_t nr, int64_t r) {
+    k_process *p = t->proc;
+    if (!p->fresh || nr == 98 || nr == 113 || nr == 101 || nr == 115 || nr == 124 || nr == 179) return;    /* futex, clocks, sleeps, yields */
+    uint64_t age = k_now() - p->started;
+    if (age > 3000000000ull) return;
+    struct k_call_note *n = &p->notes[(unsigned)atomic_fetch_add(&p->note_n, 1) % LEN(p->notes)];
+    n->nr = (uint32_t)nr, n->r = r, n->tid = t->tid, n->ms = (uint32_t)(age / 1000000);
+    n->a[0] = t->x0, n->a[1] = t->r.x[1], n->a[2] = t->r.x[2], n->path[0] = 0;
+    uint64_t at = path_arg(nr, t), data = 0, len = 0, iov[2];
+    /* What it wrote or sent, the first bytes: appspawn's child tells its parent why its setup failed as a number (pipe or socket) before it
+     * exits 0, and with HarmonyOS' log at warnings (a phone not in developer mode) that number is all there is. */
+    if (nr == 64 || nr == 206) data = t->r.x[1], len = t->r.x[2];
+    else if (nr == 66 && t->r.x[2] && k_copy(iov, (void *)t->r.x[1], 16)) data = iov[0], len = iov[1];
+    else if (nr == 211) { uint64_t m[3]; if (k_copy(m, (void *)t->r.x[1], 24) && k_copy(iov, (void *)m[2], 16)) data = iov[0], len = iov[1]; }
+    if (data && len) {
+        unsigned char b[20]; size_t k = len < sizeof b ? (size_t)len : sizeof b, o = 0;
+        if (k_copy(b, (void *)data, k)) {
+            bool text = true;
+            for (size_t i = 0; i < k; i++) if (b[i] < 32 || b[i] > 126) text = false;
+            n->path[o++] = '=';
+            if (text) { n->path[o++] = '"'; memcpy(n->path + o, b, k); o += k; n->path[o++] = '"'; }        /* k <= 20, room 48 */
+            else for (size_t i = 0; i < k && o + 3 < sizeof n->path; i++) o += (size_t)snprintf(n->path + o, sizeof n->path - o, "%02x", b[i]);
+            n->path[o] = 0;
+        }
+    } else if (at && !(nr == 221 && r == 0)) {
+        size_t i = 0;
+        while (i < sizeof n->path - 1 && k_copy(n->path + i, (char *)at + i, 1) && n->path[i]) i++;
+        n->path[i] = 0;
+    }
+}
+void k_note_exit(k_thread *t) {
+    k_process *p = t->proc;
+    if (!p->fresh || k_now() - p->started > 3000000000ull) return;
+    char *w = malloc(2048); size_t at = 0; char pc[300];
+    describe(p, t->r.pc, pc, sizeof pc); at += (size_t)snprintf(w + at, 2048 - at, "exit(%d) at %s", (int)t->x0, pc);
+    describe(p, t->r.x[30], pc, sizeof pc); at += (size_t)snprintf(w + at, 2048 - at, ", from %s", pc);
+    uint64_t fp = t->r.x[29], rec[2];
+    for (int i = 0; i < 10 && at < 1700 && fp && fp % 8 == 0 && k_copy(rec, (void *)fp, 16) && rec[1]; i++) {
+        describe(p, rec[1], pc, sizeof pc); at += (size_t)snprintf(w + at, 2048 - at, " < %s", pc);
+        if (rec[0] <= fp) break;
+        fp = rec[0];
+    }
+    char *old = p->exit_where; p->exit_where = w; free(old);
+}
+static const char *err_name(int e) {
+    static const char *const names[] = { [1] = "EPERM", [2] = "ENOENT", [3] = "ESRCH", [4] = "EINTR", [5] = "EIO", [9] = "EBADF", [11] = "EAGAIN", [12] = "ENOMEM", [13] = "EACCES",
+        [14] = "EFAULT", [16] = "EBUSY", [17] = "EEXIST", [18] = "EXDEV", [19] = "ENODEV", [20] = "ENOTDIR", [21] = "EISDIR", [22] = "EINVAL", [24] = "EMFILE", [25] = "ENOTTY",
+        [28] = "ENOSPC", [30] = "EROFS", [32] = "EPIPE", [34] = "ERANGE", [36] = "ENAMETOOLONG", [38] = "ENOSYS", [39] = "ENOTEMPTY", [61] = "ENODATA", [95] = "EOPNOTSUPP",
+        [110] = "ETIMEDOUT", [111] = "ECONNREFUSED" };
+    return e > 0 && e < (int)LEN(names) && names[e] ? names[e] : "";
+}
+static k_lock shorts_l = K_LOCK_INIT;
+static struct { char comm[16]; int n; } short_names[48]; static int n_short_names;
+static char short_told[6][6144]; static int n_short_told;           /* the first five told, then the latest */
+static void short_life(k_process *p) {
+    uint64_t lived = k_now() - p->started;
+    if (lived > 3000000000ull) return;
+    lock(&shorts_l);
+    int i = 0;
+    while (i < n_short_names && strncmp(short_names[i].comm, p->comm, 16)) i++;
+    if (i == n_short_names && i < (int)LEN(short_names)) memcpy(short_names[n_short_names++].comm, p->comm, 16);
+    int n = i < n_short_names ? ++short_names[i].n : 1;
+    unlock(&shorts_l);
+    if (n > 3 && n % 200) return;
+    char *b = malloc(6144); size_t at = 0;
+    if (p->status & 127) at += (size_t)snprintf(b + at, 6144 - at, "%.16s[%d] (uid %u, from %d) ended by signal %d after %llu ms without a program of its own (%d of this name)\n", p->comm, p->pid, p->uid, p->ppid, p->status & 127, (unsigned long long)lived / 1000000, n);
+    else at += (size_t)snprintf(b + at, 6144 - at, "%.16s[%d] (uid %u, from %d) ended with status %d after %llu ms without a program of its own (%d of this name)\n", p->comm, p->pid, p->uid, p->ppid, p->status >> 8 & 255, (unsigned long long)lived / 1000000, n);
+    if (p->exit_where) at += (size_t)snprintf(b + at, 6144 - at, "  where: %s\n", p->exit_where);
+    int total = atomic_load(&p->note_n), first = total > (int)LEN(p->notes) ? total - (int)LEN(p->notes) : 0;
+    at += (size_t)snprintf(b + at, 6144 - at, "  its last %d calls of %d (ms after the fork, thread, call(arguments) = result):\n", total - first, total);
+    for (int k = first; k < total && at < 6000; k++) {
+        const struct k_call_note *c = &p->notes[(unsigned)k % LEN(p->notes)];
+        char rv[24]; if (c->r > 0xffff) snprintf(rv, sizeof rv, "%#llx", (unsigned long long)c->r); else snprintf(rv, sizeof rv, "%lld", (long long)c->r);
+        at += (size_t)snprintf(b + at, 6144 - at, "  %c %u %d %u(%#llx, %#llx, %#llx) = %s %s%s%s\n", c->r < 0 && c->r > -4096 ? '!' : ' ', c->ms, c->tid, c->nr,
+                               (unsigned long long)c->a[0], (unsigned long long)c->a[1], (unsigned long long)c->a[2], rv, c->r < 0 && c->r > -4096 ? err_name((int)-c->r) : "", c->path[0] ? " " : "", c->path);
+    }
+    if (at >= 6144) at = 6143;
+    b[at] = 0;
+    lock(&shorts_l);
+    int slot = n_short_told < 5 ? n_short_told++ : 5;
+    memcpy(short_told[slot], b, at + 1);
+    unlock(&shorts_l);
+    for (char *l = b, *e; *l; l = e + 1) { e = strchr(l, '\n'); if (!e) break; *e = 0; k_say("short life: %s", l); }
+    free(b);
+}
+void harbor_short_lives(char *text, size_t room) {
+    size_t at = 0; *text = 0;
+    lock(&shorts_l);
+    for (int i = 0; i < n_short_names && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s%.16s %d times", i ? ", " : "", short_names[i].comm, short_names[i].n);
+    if (at < room) at += (size_t)snprintf(text + at, room - at, n_short_names ? "\n" : "none\n");
+    for (int i = 0; i < n_short_told && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s%s", i == 5 ? "the latest:\n" : "", short_told[i]);
+    unlock(&shorts_l);
+}
+
 /* ---- ending ---- */
 void k_exit_process(k_process *p, int status) {
     if (atomic_exchange(&p->dying, true)) return;
@@ -706,6 +814,7 @@ static void process_gone(k_process *p) {
     k_share_leave(p);
     if (m) k_memory_put(m);
     if (k_verbose) k_say("%s[%d] ended, status %#x", p->comm, p->pid, p->status);
+    if (p->fresh) short_life(p);
     lock(&k_tasks);
     p->zombie = true;
     k_process *init = p->pid == 1 ? NULL : k_process_find(1);

@@ -656,7 +656,11 @@ static int64_t mount(uint64_t src, uint64_t at, uint64_t type, uint64_t flags) {
         goto out;
     }
     char to[NAME];
-    if (flags & 4096) {
+    /* HarmonyOS' stacked filesystems (sharefs for apps' shared folders, hmdfs for an account's distributed folder) show the folder they are
+     * stacked on: a bind of it, when it is a folder (otherwise they are refused as before) */
+    bool stacked = (!strcmp(kind, "sharefs") || !strcmp(kind, "hmdfs")) && src && at_place(-100, src, 0, true, s) >= 0 && s->kind == 'D';
+    if (stacked) strcpy(to, s->real);
+    else if (flags & 4096) {
         r = at_place(-100, src, 0, true, s);
         if (r >= 0 && !s->kind) r = -L_ENOENT;
         if (r < 0) goto out;
@@ -671,7 +675,7 @@ static int64_t mount(uint64_t src, uint64_t at, uint64_t type, uint64_t flags) {
         host_path(to, h); make_parents(to); mkdir(h, 0700);
         k_attr a = { 040755, 0, 0, 0 }; SETX(h, OURS, &a, sizeof a);
     } else if (!strcmp(kind, "ext4") || !strcmp(kind, "f2fs") || !strcmp(kind, "erofs") || !strcmp(kind, "hmfs")) goto out;     /* the partitions: all are there already */
-    else { r = -L_ENODEV; k_missing("mount", 0, 0); goto out; }
+    else { r = -L_ENODEV; char w[64]; snprintf(w, sizeof w, "mount of kind '%.16s' at %.36s", kind, t->seen); k_missing(w, 0, 0); goto out; }
     lock(&ns->l);
     ns->m = realloc(ns->m, sizeof *ns->m * (size_t)(ns->n + 1));
     char abs[NAME * 2]; snprintf(abs, sizeof abs, "%s%s", ns->root, strcmp(t->seen, "/") ? t->seen : "");
