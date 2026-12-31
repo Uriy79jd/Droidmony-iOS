@@ -31,7 +31,8 @@ uint64_t mark(const bytes &raw);
 // pack.inside: the libraries in an app package (zip): name in the package, its bytes, where it lies (0 when compressed)
 struct Inside { std::string filename; bytes raw; uint64_t at; };
 // Calls back for each library in order; throws std::runtime_error when the package is damaged (after those found before).
-void inside(const std::string &path, const std::function<void(Inside &)> &each);
+// only: just the library of that name (the others are not read)
+void inside(const std::string &path, const std::function<void(Inside &)> &each, const std::string &only = "");
 
 std::string sha256(const uint8_t *p, size_t n, const uint8_t *p2 = nullptr, size_t n2 = 0);   // raw 32 bytes
 }

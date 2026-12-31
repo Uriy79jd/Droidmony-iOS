@@ -21,7 +21,7 @@ namespace fetch {
 const char *HOST = "https://update.dbankcdn.com/download/data/pub_13/HWHOTA_hota_900_9";
 const Offer PURA70 = { "pura70-7.0.0.107", "Pura 70 Pro+", "7.0.0.107 SP8", "HBN-AL00;HBN-AL10;HBN-AL80",
                        "https://update.dbankcdn.com/download/data/pub_13/HWHOTA_hota_900_9/6e/v3/v8JuxUb2TBejup8P2vgrrQ/full/update_full_base.zip", 7050120690ull };
-static const int LINES = 16; static const uint64_t PART = 2 << 20;
+static const int LINES = 16; static const uint64_t PART = 2 << 20;   // ~16 parts of 2 MB in flight, 4 more waiting at most: ~40 MB
 
 static uint16_t u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -176,7 +176,7 @@ static void stream(const FetchGet &get, uint64_t at, uint64_t end, const std::fu
     for (uint64_t p = at; p < end; p += PART) list.push_back({ p, std::min(PART, end - p) });
     std::mutex m; std::condition_variable cv;
     std::map<size_t, std::string> results; size_t next_take = 0, next_get = 0; std::string bad; bool stop = false;
-    size_t window = LINES + 8;
+    size_t window = LINES + 4;
     auto work = [&]() {
         for (;;) {
             size_t i;
@@ -196,23 +196,84 @@ static void stream(const FetchGet &get, uint64_t at, uint64_t end, const std::fu
           if (!results.count(i)) { fail = "download failed: " + bad; break; }
           body = std::move(results[i]); results.erase(i); next_take = i + 1; }
         cv.notify_all();
-        if (!take(body)) { fail = "stopped"; break; }
+        bool more;
+        try { more = take(body); }
+        catch (...) {                                       // the threads end first, then the error goes on
+            { std::lock_guard<std::mutex> g(m); stop = true; } cv.notify_all();
+            for (auto &t : threads) t.join();
+            throw;
+        }
+        if (!more) { fail = "stopped"; break; }
     }
     { std::lock_guard<std::mutex> g(m); stop = true; } cv.notify_all();
     for (auto &t : threads) t.join();
     if (!fail.empty()) throw Fail(fail);
 }
 
+// The resume point, OUT/resume: plain bytes, written to OUT/resume.new and renamed over the old one.
+struct Resume {
+    char magic[8];                       // "DRMRES2"
+    uint64_t at, packed, size;           // which package (update.bin's place, packed and plain size)
+    uint64_t in;                         // bytes of update.bin (packed) taken; with bits, the last of them only in part
+    uint32_t bits, window_n;             // bits of byte in-1 not yet taken; how much of window holds output
+    uint64_t out;                        // bytes of update.bin (plain) written out
+    char cur[64]; uint32_t cur_skipping; // the image being written at that point ("" between images)
+    Sha sum;                             // its running SHA-256
+    uint8_t window[32768];
+};
+static bool load_resume(const std::string &path, const Package &pk, Resume &r) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    ssize_t k = ::read(fd, &r, sizeof r); close(fd);
+    return k == (ssize_t)sizeof r && !memcmp(r.magic, "DRMRES2", 8) && r.at == pk.at && r.packed == pk.packed && r.size == pk.size && r.in <= pk.packed && r.window_n <= sizeof r.window && r.bits < 8 && memchr(r.cur, 0, sizeof r.cur);
+}
+static bool save_resume(const std::string &path, const Resume &r) {
+    std::string t = path + ".new";
+    int fd = open(t.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) return false;
+    bool ok = write(fd, &r, sizeof r) == (ssize_t)sizeof r && !fsync(fd);
+    close(fd);
+    return ok && !rename(t.c_str(), path.c_str());
+}
+static bool spill(const std::string &path, const std::string &b) {
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) return false;
+    bool ok = write(fd, b.data(), b.size()) == (ssize_t)b.size(); close(fd); return ok;
+}
+static bool slurp(const std::string &path, std::string &b) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    char t[65536]; ssize_t k; b.clear(); while ((k = ::read(fd, t, sizeof t)) > 0) b.append(t, (size_t)k); close(fd); return true;
+}
+
 bool images(const FetchGet &get, const Package &pk, const std::string &out, const std::vector<std::string> &wanted, const Progress &progress,
-            std::vector<std::string> &done, std::string &why) {
+            std::vector<std::string> &done, std::string &why, const Hooks &hooks) {
     mkdir(out.c_str(), 0755);
+    const std::string resume_path = out + "/resume", head_path = out + "/head";
+    auto done_before = [&](const std::string &n) { return hooks.done_before && hooks.done_before(n); };
+    int fd = -1;
+    struct FdEnd { int *fd; ~FdEnd() { if (*fd >= 0) close(*fd); } } fdend{ &fd };
     try {
         z_stream z{}; inflateInit2(&z, -15);
         struct ZEnd { z_stream *z; ~ZEnd() { inflateEnd(z); } } zend{ &z };
-        uint64_t pos = 0, used = 0; std::string head; bool planned = false;
-        std::vector<Part> plan; int fd = -1; Sha sum; bool skipping = false; std::string cur;
+        uint64_t pos = 0, used = 0, start_in = 0, last_mark = 0; std::string head; bool planned = false;
+        std::vector<Part> plan; Sha sum; bool skipping = false; std::string cur;
         auto began = std::chrono::steady_clock::now(); auto last = began;
         std::vector<char> o(4 << 20);
+        auto finish_image = [&](Part &x, const std::string &path) {
+            std::string ok = path + ".ok";
+            if (!skipping) {
+                if (fsync(fd)) {}
+                close(fd); fd = -1;
+                if (sum.hex() != x.sha) { unlink(path.c_str()); unlink(resume_path.c_str()); throw Fail(x.name + ": damaged (its sum is wrong)"); }
+                int k = open(ok.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); if (k >= 0) close(k);
+            }
+            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            if (progress) progress(used, pk.packed, x.name + ".image: " + std::to_string(x.size) + " bytes, sum good" + (skipping ? " (from before)" : "") + ", after " + std::to_string((int)secs) + " s");
+            if (!done_before(x.name) && hooks.on_image) { std::string w; if (!hooks.on_image(x.name, path, w)) throw Fail(w.empty() ? x.name + ": could not be used" : w); }
+            done.push_back(x.name); plan.erase(plan.begin()); cur.clear(); skipping = false;
+        };
+        auto open_image = [&](Part &x, bool fresh) {
+            std::string path = out + "/" + x.name + ".image";
+            fd = open(path.c_str(), O_RDWR | O_CREAT | (fresh ? O_TRUNC : 0) | O_CLOEXEC, 0644);
+            if (fd < 0 || ftruncate(fd, (off_t)x.size)) throw Fail(x.name + ": cannot write (is the storage full?)");
+        };
         auto give = [&](const uint8_t *b, size_t n, uint64_t frm) {
             uint64_t end = frm + n;
             while (!plan.empty() && plan[0].at < end) {
@@ -221,12 +282,8 @@ bool images(const FetchGet &get, const Package &pk, const std::string &out, cons
                 if (cur != x.name) {
                     cur = x.name; sum = Sha();
                     struct stat s;
-                    skipping = !stat(ok.c_str(), &s) && !stat(path.c_str(), &s) && (uint64_t)s.st_size == x.size;   // checked in an earlier try
-                    if (!skipping) {
-                        unlink(ok.c_str());
-                        fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                        if (fd < 0 || ftruncate(fd, (off_t)x.size)) throw Fail(x.name + ": cannot write (is the storage full?)");
-                    }
+                    skipping = done_before(x.name) || (!stat(ok.c_str(), &s) && !stat(path.c_str(), &s) && (uint64_t)s.st_size == x.size);   // from an earlier try
+                    if (!skipping) { unlink(ok.c_str()); open_image(x, true); }
                 }
                 uint64_t a = x.at > frm ? x.at - frm : 0, e = std::min<uint64_t>(n, x.at + x.size - frm);
                 const uint8_t *piece = b + a; uint64_t len = e - a, off = frm + a - x.at;
@@ -242,35 +299,76 @@ bool images(const FetchGet &get, const Package &pk, const std::string &out, cons
                     }
                 }
                 if (x.at + x.size > end) return;
-                if (!skipping) {
-                    fsync(fd); close(fd); fd = -1;
-                    if (sum.hex() != x.sha) { unlink(path.c_str()); throw Fail(x.name + ": damaged (its sum is wrong)"); }
-                    int k = open(ok.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); if (k >= 0) close(k);
-                }
-                double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-                if (progress) progress(used, pk.packed, x.name + ".image: " + std::to_string(x.size) + " bytes, sum good" + (skipping ? " (from before)" : "") + ", after " + std::to_string((int)secs) + " s");
-                done.push_back(x.name); plan.erase(plan.begin()); cur.clear();
+                finish_image(x, path);
             }
         };
-        bool finished = false;
-        stream(get, pk.at, pk.at + pk.packed, [&](const std::string &chunk) {
-            used += chunk.size();
-            z.next_in = (Bytef *)chunk.data(); z.avail_in = (uInt)chunk.size();
+        auto make_plan = [&]() {
+            std::vector<Part> all;
+            if (!parts(head, pk.size, all)) throw Fail("update.bin has a form not known here");
+            std::string list; for (auto &x : all) list += x.name + " (" + std::to_string(x.size >> 20) + " MB), ";
+            if (progress) progress(used, pk.packed, "update.bin holds: " + list);
+            for (const char *must : { "system", "vendor", "sys_prod", "chip_prod" }) if (std::none_of(all.begin(), all.end(), [&](const Part &x) { return x.name == must; })) throw Fail("not a full package of HarmonyOS");
+            plan.clear();
+            for (auto &x : all) if (std::find(wanted.begin(), wanted.end(), x.name) != wanted.end()) plan.push_back(x);
+        };
+        // A resume point from a run before: inflate begins again there, with its window, and the server is asked from that byte on.
+        Resume r{}; bool resumed = false; int prime_bits = 0;
+        if (load_resume(resume_path, pk, r) && slurp(head_path, head) && head.size() >= 65536) {
+            make_plan();
+            bool fine = true;
+            for (auto &x : plan) if (x.at + x.size <= r.out && !done_before(x.name)) {       // images that were whole before the point
+                struct stat s; std::string path = out + "/" + x.name + ".image";
+                if (stat((path + ".ok").c_str(), &s) || stat(path.c_str(), &s)) { fine = false; break; }
+            }
+            if (fine && r.cur[0] && !r.cur_skipping && !done_before(r.cur)) {         // the image that was being written must still be there
+                struct stat st; if (stat((out + "/" + r.cur + ".image").c_str(), &st)) fine = false;
+            }
+            if (fine) {
+                resumed = true; planned = true; pos = r.out; start_in = r.in; used = r.in; last_mark = r.out;
+                inflateReset(&z);
+                prime_bits = (int)r.bits;
+                if (r.window_n && !prime_bits) inflateSetDictionary(&z, r.window, r.window_n);
+                std::vector<Part> keep;
+                for (auto &x : plan) {
+                    if (x.at + x.size > r.out) { keep.push_back(x); continue; }
+                    // whole before the point: unpacked now, if that did not happen before the run ended
+                    if (!done_before(x.name) && hooks.on_image) { std::string w; if (!hooks.on_image(x.name, out + "/" + x.name + ".image", w)) throw Fail(w.empty() ? x.name + ": could not be used" : w); }
+                    done.push_back(x.name);
+                }
+                plan = keep;
+                if (r.cur[0] && !plan.empty() && plan[0].name == r.cur && plan[0].at < r.out) {
+                    cur = r.cur; skipping = r.cur_skipping || done_before(cur); sum = r.sum;
+                    if (!skipping) { unlink((out + "/" + cur + ".image.ok").c_str()); open_image(plan[0], false); }
+                }
+                head.clear(); head.shrink_to_fit();
+                if (progress) progress(used, pk.packed, "going on from " + std::to_string(r.out >> 20) + " MB of update.bin (" + std::to_string(r.in >> 20) + " MB downloaded before)");
+                if (plan.empty()) { unlink(resume_path.c_str()); return true; }
+            } else { unlink(resume_path.c_str()); head.clear(); plan.clear(); }
+        }
+        uint64_t from = pk.at + start_in - (prime_bits ? 1 : 0);
+        bool finished = false, first_chunk = true;
+        stream(get, from, pk.at + pk.packed, [&](const std::string &chunk) {
+            const uint8_t *in0 = (const uint8_t *)chunk.data(); size_t in_n = chunk.size();
+            if (first_chunk && prime_bits) {                    // the byte that was only in part taken
+                if (inflatePrime(&z, prime_bits, in0[0] >> (8 - prime_bits)) != Z_OK) throw Fail("cannot go on from the resume point");
+                in0++, in_n--;
+                if (r.window_n) inflateSetDictionary(&z, r.window, r.window_n);
+            }
+            first_chunk = false;
+            uint64_t chunk_base = used;                     // bytes of update.bin taken before this chunk
+            used += in_n;
+            z.next_in = (Bytef *)in0; z.avail_in = (uInt)in_n;
             for (bool more = true; more && !finished;) {
                 z.next_out = (Bytef *)o.data(); z.avail_out = (uInt)o.size();
-                int r = inflate(&z, Z_NO_FLUSH);
-                if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR) throw Fail("update.bin is damaged (inflate " + std::to_string(r) + ")");
+                int rr = inflate(&z, planned ? Z_BLOCK : Z_NO_FLUSH);
+                if (rr != Z_OK && rr != Z_STREAM_END && rr != Z_BUF_ERROR) throw Fail("update.bin is damaged (inflate " + std::to_string(rr) + ")");
                 size_t got = o.size() - z.avail_out;
                 const uint8_t *data = (const uint8_t *)o.data(); size_t n = got;
                 if (!planned) {
                     head.append((const char *)data, n); pos += n; n = 0;
                     if (head.size() >= 65536) {
-                        std::vector<Part> all;
-                        if (!parts(head, pk.size, all)) throw Fail("update.bin has a form not known here");
-                        std::string list; for (auto &x : all) list += x.name + " (" + std::to_string(x.size >> 20) + " MB), ";
-                        if (progress) progress(used, pk.packed, "update.bin holds: " + list);
-                        for (const char *must : { "system", "vendor", "sys_prod", "chip_prod" }) if (std::none_of(all.begin(), all.end(), [&](const Part &x) { return x.name == must; })) throw Fail("not a full package of HarmonyOS");
-                        for (auto &x : all) if (std::find(wanted.begin(), wanted.end(), x.name) != wanted.end()) plan.push_back(x);
+                        make_plan();
+                        spill(head_path, head);
                         planned = true;
                         give((const uint8_t *)head.data(), head.size(), 0);
                         pos = head.size(); head.clear(); head.shrink_to_fit();
@@ -280,22 +378,35 @@ bool images(const FetchGet &get, const Package &pk, const std::string &out, cons
                     give(data, n, pos); pos += n;
                     if (plan.empty()) { finished = true; break; }
                 }
-                if (r == Z_STREAM_END) break;
-                if (r == Z_BUF_ERROR && !got) break;
+                // a resume point at the end of a deflate block, once enough has been written since the last one
+                if (planned && (z.data_type & 128) && !(z.data_type & 64) && pos - last_mark >= hooks.checkpoint_every) {
+                    Resume s{}; memcpy(s.magic, "DRMRES2", 8); s.at = pk.at; s.packed = pk.packed; s.size = pk.size;
+                    s.in = chunk_base + (uint64_t)((const uint8_t *)z.next_in - in0); s.bits = (uint32_t)(z.data_type & 7); s.out = pos;
+                    uInt wn = sizeof s.window; if (inflateGetDictionary(&z, s.window, &wn) != Z_OK) wn = 0; s.window_n = wn;
+                    if (!cur.empty() && cur.size() < sizeof s.cur) { memcpy(s.cur, cur.data(), cur.size()); s.cur_skipping = skipping; s.sum = sum; }
+                    if (fd >= 0) fsync(fd);
+                    if (wn == 32768) { save_resume(resume_path, s); last_mark = pos; }
+                }
+                if (rr == Z_STREAM_END) break;
+                if (rr == Z_BUF_ERROR && !got) break;
                 more = z.avail_in || !z.avail_out;          // input left, or output that did not fit
             }
             auto now = std::chrono::steady_clock::now();
             if (progress && std::chrono::duration<double>(now - last).count() > 1) {
-                last = now; double secs = std::chrono::duration<double>(now - began).count();
-                progress(used, pk.packed, std::to_string(used >> 20) + " of " + std::to_string(pk.packed >> 20) + " MB read, " + std::to_string((int)((used >> 20) / std::max(1.0, secs))) + " MB/s");
+                last = now; double secs = std::max(0.5, std::chrono::duration<double>(now - began).count());
+                double speed = (double)(used - start_in) / 1048576.0 / secs;
+                char b[200]; snprintf(b, sizeof b, "%llu of %llu MB, %.1f MB/s%s", (unsigned long long)(used >> 20), (unsigned long long)(pk.packed >> 20), speed, resumed ? " (resumed)" : "");
+                std::string line = b;
+                if (speed > 0.1) { double left = (double)(pk.packed - used) / 1048576.0 / speed; snprintf(b, sizeof b, ", about %d min left", (int)(left / 60 + 1)); line += b; }
+                progress(used, pk.packed, line);
             }
             return !finished;
         });
-        if (fd >= 0) close(fd);
         if (!finished && !plan.empty()) throw Fail("the package is cut off");
+        unlink(resume_path.c_str()); unlink(head_path.c_str());
         return true;
     } catch (Fail &e) {
-        if (e.what() == std::string("stopped")) return true;             // stream() stops early once every wanted image is there
+        if (e.what() == std::string("stopped")) { unlink(resume_path.c_str()); unlink(head_path.c_str()); return true; }   // stream() stops early once every wanted image is there
         why = e.what(); return false;
     } catch (std::exception &e) { why = e.what(); return false; }
 }

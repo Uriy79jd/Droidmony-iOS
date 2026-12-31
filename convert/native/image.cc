@@ -768,7 +768,7 @@ uint64_t mark(const bytes &raw) {
 }
 
 // ---- pack.inside: a zip's central directory, its libraries read (stored or deflated) and their CRC checked, as zipfile does ----
-void inside(const std::string &path, const std::function<void(Inside &)> &each) {
+void inside(const std::string &path, const std::function<void(Inside &)> &each, const std::string &only) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open");
     struct Closer { FILE *f; ~Closer() { fclose(f); } } closer{ f };
@@ -813,6 +813,7 @@ void inside(const std::string &path, const std::function<void(Inside &)> &each) 
         p += 46 + nl + xl + cl;
         (void)flags;
         if (!ends(name, ".so")) continue;
+        if (!only.empty() && name != only) continue;
         uint64_t header = where + concat;
         bytes lh = rd(header, 30);
         if (memcmp(lh.data(), "PK\3\4", 4)) throw std::runtime_error("BadZipFile: Bad magic number for file header");

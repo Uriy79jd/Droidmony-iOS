@@ -50,6 +50,28 @@ static record *now;
 static os_unfair_lock log_lock = OS_UNFAIR_LOCK_INIT;
 static CFAbsoluteTime began;
 
+/* ---- the screen HarmonyOS gets (Settings > Screen size) ----
+ * Full screen: the whole display (an iPhone 16: 1179 x 2556 pixels, 393 x 852 points). With bars: only the part between the status bar /
+ * Dynamic Island and the home indicator; those strips stay black and belong to iOS, so its swipes (home, Control and Notification Center)
+ * do not fight HarmonyOS' own. HarmonyOS learns the size when it starts, so a change takes effect at the next start. */
+static NSString *const SCREEN_MODE = @"screenMode";          /* 0 full screen, 1 with bars */
+static NSInteger screen_w, screen_h;                          /* what HarmonyOS gets, in pixels */
+static NSInteger native_w, native_h; static CGFloat px_per_pt = 3;
+static int bar_top, bar_bottom;                               /* in pixels; 0 when full screen */
+static bool screen_fixed;                                     /* harbor_screen has been told: the size holds until the next start */
+static UIWindow *the_window;
+enum { DPI = 460 };                                           /* an iPhone 16's pixels per inch (also 16 Pro, 15, 14 Pro...) */
+static bool with_bars(void) { return [NSUserDefaults.standardUserDefaults integerForKey:SCREEN_MODE] == 1; }
+static NSString *mode_name(bool bars) { return bars ? @"With bars" : @"Full screen"; }
+static NSString *screen_line(void) {
+    bool wanted = with_bars(), running = bar_top || bar_bottom;
+    NSString *s = [NSString stringWithFormat:@"Screen: %@, %ld x %ld pixels (%.0f x %.0f points) at %d dpi for HarmonyOS; the display is %ld x %ld", mode_name(screen_fixed ? running : wanted),
+                   (long)screen_w, (long)screen_h, screen_w / px_per_pt, screen_h / px_per_pt, DPI, (long)native_w, (long)native_h];
+    if (running) s = [s stringByAppendingFormat:@", black bars %d px at the top and %d px at the bottom", bar_top, bar_bottom];
+    if (screen_fixed && wanted != running) s = [s stringByAppendingFormat:@" (%@ chosen: from the next start)", mode_name(wanted)];
+    return s;
+}
+
 static void add(const char *s, size_t n) {
     if (n > RING / 2) n = RING / 2;
     os_unfair_lock_lock(&log_lock);
@@ -119,7 +141,7 @@ static NSString *device(void) {
     struct utsname u; uname(&u);
     NSNumber *room = [NSFileManager.defaultManager attributesOfFileSystemForPath:NSHomeDirectory() error:nil][NSFileSystemFreeSize];
     NSString *number = [NSDictionary dictionaryWithContentsOfFile:[droidmony_bundle_path() stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleVersion"] ?: @"?";
-    return [NSString stringWithFormat:@"Droidmony for iPhone build %@ (%s), %s, iOS %@, %.1f GB memory, %.1f GB storage free; %@", number, BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9, droidmony_host()];
+    return [NSString stringWithFormat:@"Harbor for iPhone build %@ (%s), %s, iOS %@, %.1f GB memory, %.1f GB storage free; %@", number, BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9, droidmony_host()];
 }
 /* What the log says about the start: services init started, the last one, milestones (bootevent.*, 19 on a Pura), and services that ended badly. */
 static NSString *boot_progress(NSArray<NSString *> *lines) {
@@ -159,7 +181,7 @@ static NSString *report(const record *r, bool all) {
     static const char *const states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
     NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
-    NSMutableString *s = [NSMutableString stringWithFormat:@"Droidmony for iPhone report (HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), droidmony_install_state, r == now ? @"This run" : @"The run before",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"Harbor for iPhone report (Droidmony: HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), screen_line(), droidmony_install_status(), r == now ? @"This run" : @"The run before",
                           r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress(lines), gpu_status(kept), notes_of(r)];
     [s appendFormat:@"\nThis run's first steps\n%s", early_stages()];
     if (*early_before()) [s appendFormat:@"\nHow the run before began and ended\n%s", early_before()];
@@ -185,7 +207,6 @@ static NSString *report(const record *r, bool all) {
 }
 
 /* ---- the screen ---- */
-static NSInteger screen_w, screen_h;
 DROIDMONY_CLASS(Screen) @interface Screen : UIView
 @property (nonatomic) uint64_t shown;
 @property (nonatomic) bool alive;           /* something else than black has been there */
@@ -308,18 +329,21 @@ DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
 }
 - (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 3; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return s == 0 ? (before ? 3 : 2) : 1; }
-- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return @[ @"Report", @"Screen", @"Data" ][s]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 4; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return s == 0 ? (before ? 3 : 2) : s == 1 ? 2 : 1; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return @[ @"Report", @"Screen size", @"Screen", @"Data" ][s]; }
 - (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
-    return @[ @"A report has the phone's model and iOS version, the running programs, memory and OpenHarmony's log. Nothing is sent by itself.", @"The log lies over OpenHarmony's screen.", [device() stringByAppendingString:@"\nErasing happens when Harbor is next opened."] ][s];
+    return @[ @"A report has the phone's model and iOS version, the running programs, memory and HarmonyOS' log. Nothing is sent by itself.",
+              [NSString stringWithFormat:@"Full screen: HarmonyOS fills the display (%ld x %ld). With bars: black bars over the status bar and the home indicator, so the iPhone's own swipes (home, Control Center, notifications) stay the iPhone's. HarmonyOS gets the new size the next time Harbor starts.", (long)native_w, (long)native_h],
+              @"The log lies over HarmonyOS' screen.", [device() stringByAppendingString:@"\nErasing happens when Harbor is next opened."] ][s];
 }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
     if (p.section == 0) c.textLabel.text = @[ @"Copy report", @"Share full report", @"Copy report of the run before" ][p.row];
-    else if (p.section == 1) c.textLabel.text = @"Show the log", c.accessoryType = [u boolForKey:SHOW_LOG] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-    else c.textLabel.text = [u boolForKey:ERASE] ? @"Will be erased; tap to keep it" : @"Erase OpenHarmony's data", c.textLabel.textColor = UIColor.systemRedColor;
+    else if (p.section == 1) c.textLabel.text = mode_name(p.row == 1), c.accessoryType = with_bars() == (p.row == 1) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    else if (p.section == 2) c.textLabel.text = @"Show the log", c.accessoryType = [u boolForKey:SHOW_LOG] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    else c.textLabel.text = [u boolForKey:ERASE] ? @"Will be erased; tap to keep it" : @"Erase HarmonyOS' data", c.textLabel.textColor = UIColor.systemRedColor;
     if (p.section == 0) c.textLabel.textColor = UIColor.systemBlueColor;
     return c;
 }
@@ -330,8 +354,11 @@ DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
         if (p.row < 2 && now->state) note();
         if (p.row == 1) share_from(self, [t cellForRowAtIndexPath:p], report(now, true));
         else copy_from(self, report(p.row ? before : now, false));
+    } else if (p.section == 1) {
+        [u setInteger:p.row forKey:SCREEN_MODE];
+        [t reloadData];
     } else {
-        NSString *k = p.section == 1 ? SHOW_LOG : ERASE;
+        NSString *k = p.section == 2 ? SHOW_LOG : ERASE;
         [u setBool:![u boolForKey:k] forKey:k];
         [t reloadData];
     }
@@ -343,8 +370,9 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 @end
 @implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing; UIButton *gear, *copyButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
-- (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
-- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return !(bar_top || bar_bottom); }
+/* Full screen: HarmonyOS' swipes from the edges come first (iOS' need a second swipe). With bars: iOS' own, at once, in the bars. */
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return bar_top || bar_bottom ? UIRectEdgeNone : UIRectEdgeAll; }
 
 - (UIButton *)button:(NSString *)title action:(SEL)action main:(BOOL)main {
     UIButtonConfiguration *c = main ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
@@ -395,8 +423,14 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 }
 - (void)viewDidLayoutSubviews {
     CGRect b = self.view.bounds; UIEdgeInsets s = self.view.safeAreaInsets;
-    CGFloat scale = MIN(b.size.width / screen_w, b.size.height / screen_h);
-    screen.bounds = CGRectMake(0, 0, screen_w * scale, screen_h * scale), screen.center = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+    if (bar_top || bar_bottom) {
+        /* with bars: HarmonyOS' picture exactly between them, pixel for pixel */
+        CGFloat top = bar_top / px_per_pt, bottom = bar_bottom / px_per_pt;
+        screen.frame = CGRectMake(0, top, b.size.width, MAX(1, b.size.height - top - bottom));
+    } else {
+        CGFloat scale = MIN(b.size.width / screen_w, b.size.height / screen_h);
+        screen.bounds = CGRectMake(0, 0, screen_w * scale, screen_h * scale), screen.center = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+    }
     splash.frame = b, log.frame = UIEdgeInsetsInsetRect(b, s);
     gear.frame = CGRectMake(b.size.width - 60, b.size.height - s.bottom - 52, 44, 44);
     [copyButton sizeToFit];
@@ -419,25 +453,37 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 /* The three-finger menu. */
 - (void)menu {
     if (self.presentedViewController) return;
-    UIAlertController *m = [UIAlertController alertControllerWithTitle:@"Droidmony" message:device() preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *m = [UIAlertController alertControllerWithTitle:@"Harbor" message:device() preferredStyle:UIAlertControllerStyleActionSheet];
     [m addAction:[UIAlertAction actionWithTitle:@"Copy Report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self copyNow]; }]];
     [m addAction:[UIAlertAction actionWithTitle:@"Share full report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (now->state) note(); share_from(self, self.view, report(now, true)); }]];
     if (before) [m addAction:[UIAlertAction actionWithTitle:@"Copy report of the run before" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self copyBefore]; }]];
+    [m addAction:[UIAlertAction actionWithTitle:[@"Screen Size: " stringByAppendingString:mode_name(with_bars())] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self screenSize]; }]];
     [m addAction:[UIAlertAction actionWithTitle:@"Settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self settings]; }]];
     [m addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     m.popoverPresentationController.sourceView = self.view;
     [self presentViewController:m animated:YES completion:nil];
 }
+- (void)screenSize {
+    UIAlertController *m = [UIAlertController alertControllerWithTitle:@"Screen Size" message:@"Full screen: HarmonyOS fills the display.\nWith bars: black bars over the status bar and the home indicator, so the iPhone's swipes stay the iPhone's.\nTakes effect the next time Harbor starts." preferredStyle:UIAlertControllerStyleActionSheet];
+    for (int k = 0; k < 2; k++)
+        [m addAction:[UIAlertAction actionWithTitle:[mode_name(k) stringByAppendingString:with_bars() == k ? @"  \u2713" : @""] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [NSUserDefaults.standardUserDefaults setInteger:k forKey:SCREEN_MODE];
+            say([NSString stringWithFormat:@"harbor: screen size set to %@ (from the next start)", mode_name(k)]);
+        }]];
+    [m addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    m.popoverPresentationController.sourceView = self.view;
+    [self presentViewController:m animated:YES completion:nil];
+}
 - (void)showCrash {
-    NSString *why = early_before_failed() ? @"The last start of Droidmony ended before its screen came up. Copy the report and paste it into the chat, so that it can be fixed."
+    NSString *why = early_before_failed() ? @"The last start of Harbor ended before its screen came up. Copy the report and paste it into the chat, so that it can be fixed."
                                           : @"The last run did not end as it should. Copy the report and paste it into the chat, so that it can be fixed.";
-    [self tell:@"Droidmony stopped unexpectedly" text:why
-       buttons:@[ [self button:@"Copy report" action:@selector(copyBefore) main:YES], [self button:@"Share full report" action:@selector(shareBefore:) main:NO], [self button:@"Start OpenHarmony" action:@selector(startAgain) main:NO] ]];
+    [self tell:@"Harbor stopped unexpectedly" text:why
+       buttons:@[ [self button:@"Copy report" action:@selector(copyBefore) main:YES], [self button:@"Share full report" action:@selector(shareBefore:) main:NO], [self button:@"Start again" action:@selector(startAgain) main:NO] ]];
 }
 - (void)cannot:(NSString *)what why:(const char *)why {
     NSString *text = @(why) ?: @"";
     say([NSString stringWithFormat:@"harbor: cannot %@: %@", what, text]);
-    dispatch_async(dispatch_get_main_queue(), ^{ [self tell:@"OpenHarmony can't start" text:text buttons:@[ [self button:@"Copy report" action:@selector(copyNow) main:YES] ]]; });
+    dispatch_async(dispatch_get_main_queue(), ^{ [self tell:@"HarmonyOS can't start" text:text buttons:@[ [self button:@"Copy report" action:@selector(copyNow) main:YES] ]]; });
 }
 - (void)tell:(NSString *)head text:(NSString *)words buttons:(NSArray<UIButton *> *)buttons {
     crash = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -469,6 +515,21 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     timer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(second) userInfo:nil repeats:YES];
     now->state = 1, began = CFAbsoluteTimeGetCurrent();
     early_stage("starting");
+    if (!screen_fixed) {
+        screen_w = native_w, screen_h = native_h, bar_top = bar_bottom = 0;
+        if (with_bars()) {
+            UIEdgeInsets in = (self.view.window ?: the_window).safeAreaInsets;
+            if (in.top < 1 && in.bottom < 1) in = native_h / px_per_pt >= 812 ? UIEdgeInsetsMake(59, 0, 34, 0) : UIEdgeInsetsMake(20, 0, 0, 0);   /* an iPhone 16's, when iOS has not said yet */
+            bar_top = (int)ceil(in.top * px_per_pt), bar_bottom = (int)ceil(in.bottom * px_per_pt);
+            screen_h = (native_h - bar_top - bar_bottom) & ~1;
+            bar_bottom = (int)(native_h - bar_top - screen_h);
+        }
+        screen_fixed = true;
+        char dpi[8]; snprintf(dpi, sizeof dpi, "%d", DPI); setenv("HARBOR_DPI", dpi, 1);      /* kernel/msh.c tells HarmonyOS */
+        say([@"harbor: " stringByAppendingString:screen_line()]);
+        [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures], [self setNeedsUpdateOfHomeIndicatorAutoHidden], [self.view setNeedsLayout];
+        ((CAMetalLayer *)screen.layer).drawableSize = CGSizeMake(screen_w, screen_h);
+    }
     harbor_screen((int)screen_w, (int)screen_h, 60);
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         NSFileManager *m = NSFileManager.defaultManager;
@@ -484,22 +545,45 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
         /* HarmonyOS itself comes from HUAWEI on the first start (app/install.mm), then it is there. */
         if (!droidmony_is_installed()) {
             say(@"harbor: installing HarmonyOS (download from HUAWEI, unpack, convert, sign)");
+            early_stage("installing");
+            /* Keep going while the screen is on, and a little after the phone goes to the home screen or is locked; if iOS still ends
+             * the app, the install goes on from its last resume point at the next start. */
+            __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid; __block bool installing_now = true;
+            id went = nil, came = nil;
+            void (^end_task)(void) = ^{ if (task != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:task]; task = UIBackgroundTaskInvalid; } };
+            void (^begin_task)(void) = ^{
+                if (!installing_now || task != UIBackgroundTaskInvalid) return;
+                task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Installing HarmonyOS" expirationHandler:^{ say(@"harbor: install: iOS ends the time in the background now; it goes on at the next start"); end_task(); }];
+                say([NSString stringWithFormat:@"harbor: install: in the background, iOS gives about %.0f s more", UIApplication.sharedApplication.backgroundTimeRemaining]);
+            };
+            dispatch_sync(dispatch_get_main_queue(), ^{ UIApplication.sharedApplication.idleTimerDisabled = YES; });
+            went = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { begin_task(); }];
+            came = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { end_task(); UIApplication.sharedApplication.idleTimerDisabled = YES; }];
             __block NSString *last_title = nil; __block CFAbsoluteTime shown = 0;
             NSString *problem = nil;
             bool ok = droidmony_install(^(NSString *title, double share, NSString *detail) {
+                if ([title isEqualToString:@"log"]) { say(detail); return; }
                 CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
                 bool new_step = ![title isEqualToString:last_title];
                 if (new_step) { last_title = title; say([NSString stringWithFormat:@"harbor: install: %@ %@", title, detail ?: @""]); }
                 else if (t - shown < 0.3) return;
                 shown = t;
-                if ([detail hasPrefix:@"update.bin holds"] || [detail containsString:@"sum good"] || [title hasPrefix:@"Unpacked"] || [title hasPrefix:@"Laid"] || [title hasPrefix:@"Converted"]) say([NSString stringWithFormat:@"harbor: install: %@ %@", title, detail]);
-                NSString *text = [NSString stringWithFormat:@"Installing HarmonyOS 7 (first start only; keep Droidmony open)\n\n%@%@\n%@", title, share >= 0 ? [NSString stringWithFormat:@"  %.0f%%", share * 100] : @"", detail ?: @""];
-                dispatch_async(dispatch_get_main_queue(), ^{ self->installing.hidden = NO; self->installing.text = text; });
+                if ([detail hasPrefix:@"update.bin holds"] || [detail containsString:@"sum good"] || [detail hasPrefix:@"going on from"] || [title hasPrefix:@"Unpacked"] || [title hasPrefix:@"Laid"] || [title hasPrefix:@"Converted"]) say([NSString stringWithFormat:@"harbor: install: %@ %@", title, detail]);
+                NSString *head = [NSString stringWithFormat:@"%@%@", title, share >= 0 ? [NSString stringWithFormat:@"  %.0f%%", share * 100] : @""];
+                NSString *more = [NSString stringWithFormat:@"%@\nInstalling HarmonyOS 7: first start only. Harbor goes on where it stopped if it is closed.", detail ?: @""];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->splash) [self->splash progress:head share:share detail:more];
+                    else self->installing.hidden = NO, self->installing.text = [NSString stringWithFormat:@"%@\n%@", head, more];
+                });
             }, &problem);
-            dispatch_async(dispatch_get_main_queue(), ^{ self->installing.hidden = YES; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                installing_now = false; end_task();
+                [NSNotificationCenter.defaultCenter removeObserver:went]; [NSNotificationCenter.defaultCenter removeObserver:came];
+                self->installing.hidden = YES; [self->splash progressDone];
+            });
             if (!ok) { [self cannot:@"install HarmonyOS" why:(problem ?: @"?").UTF8String]; return; }
-            say([@"harbor: install: " stringByAppendingString:droidmony_install_state]);
-        } else droidmony_install_state = @"installed before";
+            say([@"harbor: install: " stringByAppendingString:droidmony_install_status()]);
+        } else droidmony_set_install_state(@"installed before");
         NSString *problem = nil;
         NSString *programs = droidmony_ready_programs(^(NSString *s) { say(s); }, &problem);
         if (!programs) { [self cannot:@"load HarmonyOS' programs" why:(problem ?: @"?").UTF8String]; return; }
@@ -559,12 +643,11 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 
 /* The window lives in a scene. Apps built with the iOS 27 SDK must use scenes or UIKit stops them at launch ("UIScene life cycle is required"),
  * and under LiveContainer the check is made for LiveContainer's own SDK (27 too) against Droidmony's Info.plist. */
-static UIWindow *the_window;
 static void open_window(UIWindowScene *scene) {
     if (the_window) return;
     UIScreen *screen = scene ? scene.screen : UIScreen.mainScreen;
     CGSize s = screen.nativeBounds.size;
-    if (s.width > 0) screen_w = (NSInteger)s.width, screen_h = (NSInteger)s.height;
+    if (s.width > 0 && !screen_fixed) native_w = screen_w = (NSInteger)s.width, native_h = screen_h = (NSInteger)s.height, px_per_pt = screen.nativeScale > 0 ? screen.nativeScale : 3;
     if (scene) the_window = [[UIWindow alloc] initWithWindowScene:scene];
     else the_window = [[UIWindow alloc] initWithFrame:screen.bounds];
     the_window.rootViewController = [Main new];
@@ -608,7 +691,7 @@ DROIDMONY_CLASS(App) @interface App : UIResponder <UIApplicationDelegate>
     }
     setenv("DROIDMONY_SERIAL", sn.UTF8String, 1), setenv("DROIDMONY_ZONE", NSTimeZone.localTimeZone.name.UTF8String, 1);
     CGSize s = UIScreen.mainScreen.nativeBounds.size;
-    screen_w = (NSInteger)s.width, screen_h = (NSInteger)s.height;
+    native_w = screen_w = (NSInteger)s.width, native_h = screen_h = (NSInteger)s.height, px_per_pt = UIScreen.mainScreen.nativeScale > 0 ? UIScreen.mainScreen.nativeScale : 3;
     a.idleTimerDisabled = YES;
     /* Should no scene come (a host that does not hand one over), a window of the old kind after a while, so that Copy Report is there. */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{

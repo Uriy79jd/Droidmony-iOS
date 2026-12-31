@@ -44,9 +44,12 @@ static void mkdirs(const std::string &p) {
 static bool is_dir(const std::string &p) { struct stat s; return !lstat(p.c_str(), &s) && S_ISDIR(s.st_mode); }
 static bool copy_file(const std::string &from, const std::string &to, bool move) {
     if (move && !rename(from.c_str(), to.c_str())) return true;
-    bytes b; if (!read_file(from, b)) return false;
-    int fd = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) return false;
-    bool ok = write_all(fd, b.data(), b.size()); close(fd);
+    int in = open(from.c_str(), O_RDONLY | O_CLOEXEC); if (in < 0) return false;
+    int fd = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) { close(in); return false; }
+    static thread_local char b[1 << 20]; bool ok = true; ssize_t k;           // in pieces: a file of the firmware can be large
+    while ((k = read(in, b, sizeof b)) > 0) if (!write_all(fd, b, (size_t)k)) { ok = false; break; }
+    if (k < 0) ok = false;
+    close(in); close(fd);
     if (ok && move) unlink(from.c_str());
     return ok;
 }
@@ -80,10 +83,12 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     std::vector<std::string> skip(std::begin(SKIP_PREFIXES), std::end(SKIP_PREFIXES));
     for (auto &p : o.test_skip) if (!p.empty()) skip.push_back(p);
     mkdirs(out + "/files");
-    struct Program { std::string name, full; bytes raw; bool have_raw = false; };
+    // A library inside an app package is only noted here (package, name in it, size) and read again by the thread that converts it: held
+    // in memory from the walk on, all of them together took gigabytes.
+    struct Program { std::string name, full, hap, entry; uint64_t size = 0; };
     std::vector<Program> programs; std::vector<std::string> index, packed, notes;
     std::map<std::string, std::string> plain, modes;
-    auto tell = [&](const std::string &s) { if (o.progress) o.progress(s); };
+    auto tell = [&](const std::string &s, double share = -1) { if (o.progress) o.progress(s, share); };
     for (const char *part : PARTS) {
         if (!is_dir(source + "/" + part)) continue;
         walk(source, part, [&](const std::string &rel, std::vector<std::string> &folders, std::vector<std::string> &names) {
@@ -107,7 +112,7 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
                 bytes head; read_file(full, head, 20);
                 std::string hn = "/" + rel + "/" + name;
                 if (head.size() >= 4 && !memcmp(head.data(), "\x7f" "ELF", 4) && (ends(full, "arkcompiler/stub.an") || is_program(head.data(), head.size()))) {
-                    programs.push_back({ hn, full }); continue;
+                    Program p; p.name = hn; p.full = full; p.size = (uint64_t)s.st_size; programs.push_back(std::move(p)); continue;
                 }
                 plain[hn] = full;
                 if (ends(name, ".hap") || ends(name, ".hsp")) {
@@ -116,7 +121,7 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
                             std::string pname = hn + "!/" + i.filename;
                             char line[64]; snprintf(line, sizeof line, " %llu %zu %llx ", (unsigned long long)i.at, i.raw.size(), (unsigned long long)mark(i.raw));
                             packed.push_back("I " + hn + line + pname);
-                            Program p{ pname, "" }; p.raw = std::move(i.raw); p.have_raw = true;
+                            Program p; p.name = pname; p.hap = full; p.entry = i.filename; p.size = i.raw.size();
                             programs.push_back(std::move(p));
                         });
                     } catch (std::exception &e) { notes.push_back("package not looked into: " + hn + ": " + e.what()); }
@@ -184,18 +189,27 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     size_t total = programs.size(), next = 0, done_n = 0;
     std::vector<Made> results(total); std::vector<char> ready(total, 0);
     std::mutex lock; std::condition_variable cv; std::atomic<bool> stop{ false };
+    // How much is held at once is bounded by bytes, not by count: a program costs about three times its size while it is converted
+    // (read, made, the copy that is changed) and its result waits until it is written in order. One larger than the budget goes alone.
     size_t window = std::max(8, o.jobs * 4);
+    std::vector<uint64_t> weight(total); uint64_t held = 0;
+    for (size_t i = 0; i < total; i++) weight[i] = programs[i].size * 3 + 65536;
     auto worker = [&]() {
         for (;;) {
             size_t i;
-            { std::unique_lock<std::mutex> g(lock); cv.wait(g, [&] { return stop || next >= total || next < done_n + window; }); if (stop || next >= total) return; i = next++; }
+            { std::unique_lock<std::mutex> g(lock);
+              cv.wait(g, [&] { return stop || next >= total || (next < done_n + window && (held == 0 || held + weight[next] <= o.memory_budget)); });
+              if (stop || next >= total) return; i = next++; held += weight[i]; }
             Made m; bytes raw;
-            if (programs[i].have_raw) raw = std::move(programs[i].raw);
-            else if (!read_file(programs[i].full, raw)) { m.why = "cannot read"; }
+            if (!programs[i].hap.empty()) {
+                try { inside(programs[i].hap, [&](Inside &x) { raw = std::move(x.raw); }, programs[i].entry); } catch (std::exception &e) { m.why = e.what(); }
+                if (m.why.empty() && raw.empty()) m.why = "not found again in its package";
+            } else if (!read_file(programs[i].full, raw)) { m.why = "cannot read"; }
             if (m.why.empty()) {
                 try { m = convert(raw, programs[i].full, target); }      // a library of a package goes by a name that is no path, as in Python (a temporary copy)
                 catch (std::exception &e) { m = Made(); m.why = e.what(); }
             }
+            bytes().swap(raw);
             { std::lock_guard<std::mutex> g(lock); results[i] = std::move(m); ready[i] = 1; }
             cv.notify_all();
         }
@@ -206,7 +220,10 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     for (size_t i = 0; i < total && !failed; i++) {
         Made m;
         { std::unique_lock<std::mutex> g(lock); cv.wait(g, [&] { return ready[i] != 0; }); m = std::move(results[i]); done_n = i + 1; }
+        struct Release { std::mutex &l; std::condition_variable &c; uint64_t &held; uint64_t w; Made &m; ~Release() { bytes().swap(m.code); bytes().swap(m.start); { std::lock_guard<std::mutex> g(l); held -= w; } c.notify_all(); } } release{ lock, cv, held, weight[i], m };
         cv.notify_all();
+        // with --move, a program packed (or the same as one packed) leaves the tree at once: tree and packs are never on the phone together
+        auto packed_now = [&]() { if (o.move && programs[i].hap.empty() && !programs[i].full.empty()) unlink(programs[i].full.c_str()); };
         const std::string &name = programs[i].name;
         if (!m.program) {
             std::string w = m.why.empty() ? "not a program" : m.why;
@@ -219,7 +236,7 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
         }
         std::string key = sha256(m.code.data(), m.code.size(), m.start.data(), m.start.size());
         auto it = seen.find(key);
-        if (it != seen.end()) { index.push_back("P " + name + " " + it->second); continue; }
+        if (it != seen.end()) { index.push_back("P " + name + " " + it->second); packed_now(); continue; }
         if (pk < 0 || at + m.code.size() > MOST) {
             bool had = pk >= 0;
             if (!finish()) { why = "cannot write a pack"; failed = true; break; }
@@ -234,7 +251,8 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
         seen[key] = line;
         index.push_back("P " + name + " " + line);
         at += m.code.size(); data_at += up(m.start.size());
-        if (o.progress && (i % 200 == 0 || i + 1 == total)) tell("converted " + std::to_string(i + 1) + " of " + std::to_string(total) + " programs");
+        packed_now();
+        if (o.progress && (i % 200 == 0 || i + 1 == total)) tell("converted " + std::to_string(i + 1) + " of " + std::to_string(total) + " programs", (double)(i + 1) / std::max<size_t>(1, total));
     }
     { std::lock_guard<std::mutex> g(lock); stop = true; } cv.notify_all();
     for (auto &t : threads) t.join();
@@ -289,7 +307,7 @@ int main(int argc, char **argv) {
     const char *para = getenv("DROIDMONY_PARA"); o.droidmony_para = para ? para : here + "../../firmware/droidmony.para";
     if (const char *s = getenv("DROIDMONY_TEST_SKIP")) o.test_skip = split(s, ',');
     if (const char *s = getenv("DROIDMONY_TEST_APPS")) { for (auto &a : split(s, ',')) if (!a.empty()) o.test_apps.push_back(a); }
-    o.progress = [](const std::string &s) { fprintf(stderr, "%s\n", s.c_str()); };
+    o.progress = [](const std::string &s, double) { fprintf(stderr, "%s\n", s.c_str()); };
     std::string report, why;
     if (!hmos_pack(o, report, why)) { fprintf(stderr, "hmos: %s\n", why.c_str()); return 1; }
     fputs(report.c_str(), stdout);

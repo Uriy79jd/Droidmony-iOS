@@ -4,7 +4,10 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <objc/message.h>
+#include <os/lock.h>
+#include <os/proc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <atomic>
@@ -13,7 +16,15 @@
 #include "install.h"
 #include "../install/installer.h"
 
-NSString *droidmony_install_state = @"not looked at yet";
+// How the install stands, for the screen and the report: written by the install's threads, read by the main one, so behind a lock.
+static os_unfair_lock state_lock = OS_UNFAIR_LOCK_INIT;
+static NSString *state_text = @"not looked at yet";
+void droidmony_set_install_state(NSString *s) { s = [s copy]; os_unfair_lock_lock(&state_lock); state_text = s; os_unfair_lock_unlock(&state_lock); }
+NSString *droidmony_install_status(void) { os_unfair_lock_lock(&state_lock); NSString *s = state_text; os_unfair_lock_unlock(&state_lock); return s; }
+static uint64_t footprint(void) {
+    task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) ? 0 : v.phys_footprint;
+}
 
 NSString *droidmony_bundle_path(void) {
     static NSString *path; static dispatch_once_t once;
@@ -48,36 +59,61 @@ NSString *droidmony_system_folder(void) { return [library() stringByAppendingPat
 bool droidmony_is_installed(void) { return [NSFileManager.defaultManager fileExistsAtPath:[droidmony_system_folder() stringByAppendingPathComponent:@".installed"]]; }
 
 // ---- the network: byte ranges of HUAWEI's package, several at once, each retried for up to five minutes ----
+// Build 6 ran out of memory here: every 2 MB part stayed in memory (5.4 GB after 160 s, then iOS ended the app). The requests run on the
+// download's own threads (std::thread), which have no autorelease pool that is ever emptied, so each autoreleased task, request, response
+// and its data lived as long as the thread, that is, the whole download. Now each try is in its own @autoreleasepool, the session keeps
+// no cache, and the bytes are copied out of the answer piece by piece into the caller's buffer.
 static NSURLSession *session(void) {
     static NSURLSession *s; static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
         c.HTTPMaximumConnectionsPerHost = 16, c.timeoutIntervalForRequest = 60, c.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        c.URLCache = nil, c.HTTPCookieStorage = nil, c.URLCredentialStorage = nil, c.HTTPShouldSetCookies = NO;
         c.HTTPAdditionalHeaders = @{ @"Accept-Encoding": @"identity", @"User-Agent": @"Droidmony-iOS" };
         s = [NSURLSession sessionWithConfiguration:c];
     });
     return s;
 }
-static bool range(NSURL *url, uint64_t at, uint64_t n, std::string &body, std::string &err, std::string &tag) {
+static bool range(NSURL *url, uint64_t at, uint64_t n, std::string &body, std::string &err, std::string &tag, NSString *tag_file) {
     static std::mutex tag_lock;
     double rest = 1; CFAbsoluteTime since = 0;
     for (;;) {
-        __block NSData *data = nil; __block NSHTTPURLResponse *answer = nil; __block NSError *failure = nil;
-        NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
-        [r setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", (unsigned long long)at, (unsigned long long)(at + n - 1)] forHTTPHeaderField:@"Range"];
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        [[session() dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *a, NSError *e) { data = d, answer = (NSHTTPURLResponse *)a, failure = e; dispatch_semaphore_signal(done); }] resume];
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-        NSString *why = nil; bool final = false;
-        if (failure) why = failure.localizedDescription;
-        else if (answer.statusCode != 206) { why = [NSString stringWithFormat:@"the server answered %ld", (long)answer.statusCode]; final = answer.statusCode >= 400 && answer.statusCode < 500 && answer.statusCode != 408 && answer.statusCode != 429; }
-        else {
-            NSString *etag = answer.allHeaderFields[@"Etag"] ?: answer.allHeaderFields[@"ETag"] ?: @"";
-            { std::lock_guard<std::mutex> g(tag_lock); if (tag.empty()) tag = etag.UTF8String; else if (tag != etag.UTF8String) { err = "the file on HUAWEI's server has changed"; return false; } }
-            NSString *cr = answer.allHeaderFields[@"Content-Range"] ?: @"";
-            if (![cr hasPrefix:[NSString stringWithFormat:@"bytes %llu-", (unsigned long long)at]]) why = @"the server sent another part";
-            else if (data.length != n) why = @"the connection ended early";
-            else { body.assign((const char *)data.bytes, data.length); return true; }
+        NSString *why = nil; bool final = false, changed = false;
+        @autoreleasepool {
+            __block NSData *data = nil; __block NSHTTPURLResponse *answer = nil; __block NSError *failure = nil;
+            NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
+            [r setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", (unsigned long long)at, (unsigned long long)(at + n - 1)] forHTTPHeaderField:@"Range"];
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            NSURLSessionDataTask *task = [session() dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *a, NSError *e) { data = d, answer = (NSHTTPURLResponse *)a, failure = e; dispatch_semaphore_signal(done); }];
+            [task resume];
+            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            task = nil;
+            if (failure) why = failure.localizedDescription;
+            else if (answer.statusCode != 206) { why = [NSString stringWithFormat:@"the server answered %ld", (long)answer.statusCode]; final = answer.statusCode >= 400 && answer.statusCode < 500 && answer.statusCode != 408 && answer.statusCode != 429; }
+            else {
+                NSString *etag = answer.allHeaderFields[@"Etag"] ?: answer.allHeaderFields[@"ETag"] ?: @"";
+                {
+                    std::lock_guard<std::mutex> g(tag_lock);
+                    if (tag.empty()) { tag = etag.UTF8String; [etag writeToFile:tag_file atomically:YES encoding:NSUTF8StringEncoding error:nil]; }      // kept for a run after this one
+                    else if (tag != etag.UTF8String) changed = true;
+                }
+                NSString *cr = answer.allHeaderFields[@"Content-Range"] ?: @"";
+                if (changed) {}
+                else if (![cr hasPrefix:[NSString stringWithFormat:@"bytes %llu-", (unsigned long long)at]]) why = @"the server sent another part";
+                else if (data.length != n) why = @"the connection ended early";
+                else {
+                    body.resize(n);
+                    char *to = &body[0];
+                    [data enumerateByteRangesUsingBlock:^(const void *bytes, NSRange range, BOOL *stop) { memcpy(to + range.location, bytes, range.length); }];
+                    return true;
+                }
+            }
+            data = nil, answer = nil, failure = nil;
+        }
+        if (changed) {
+            // HUAWEI's file is not the one the saved resume point belongs to: the next start begins again from nothing
+            [NSFileManager.defaultManager removeItemAtPath:tag_file error:nil];
+            err = "the file on HUAWEI's server has changed; open Harbor again to start the download over"; return false;
         }
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (!since) since = now;
@@ -187,7 +223,7 @@ static NSString *place_packs(void (^say)(NSString *)) {
 
 NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
     NSArray *packs = pack_files();
-    if (!packs.count) { *why = @"HarmonyOS' programs are missing. Delete Droidmony's data in LiveContainer, or reinstall it, to install HarmonyOS again."; return nil; }
+    if (!packs.count) { *why = @"HarmonyOS' programs are missing. Delete Harbor's data in LiveContainer, or reinstall it, to install HarmonyOS again."; return nil; }
     NSString *dir = [packs[0] hasPrefix:droidmony_system_folder()] ? droidmony_system_folder() : frameworks();
     if (debugged()) { say(@"harbor: JIT is on (the process is debugged): the programs are loaded unsigned"); return dir; }
     for (NSString *p in packs) {
@@ -197,8 +233,8 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
         say([NSString stringWithFormat:@"harbor: %@ does not load (%@): signing the programs with LiveContainer's certificate", p.lastPathComponent, first]);
         NSString *problem = sign_files(packs, say);
         if (problem) {
-            *why = [NSString stringWithFormat:@"HarmonyOS' programs could not be signed on this phone: %@.\n\nOpen LiveContainer, hold Droidmony, open its settings and tap \"Force Sign\", then start Droidmony again. Or enable JIT for LiveContainer (StikDebug or SideStore).", problem];
-            droidmony_install_state = [NSString stringWithFormat:@"installed; signing failed: %@ (first dlopen: %@)", problem, first];
+            *why = [NSString stringWithFormat:@"HarmonyOS' programs could not be signed on this phone: %@.\n\nOpen LiveContainer, hold Harbor, open its settings and tap \"Force Sign\", then start Harbor again. Or enable JIT for LiveContainer (StikDebug or SideStore).", problem];
+            droidmony_set_install_state([NSString stringWithFormat:@"installed; signing failed: %@ (first dlopen: %@)", problem, first]);
             return nil;
         }
         if (!dlopen(p.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) { *why = [NSString stringWithFormat:@"Signed, but %@ still does not load: %s. Try \"Force Sign\" in LiveContainer.", p.lastPathComponent, dlerror() ?: "?"]; return nil; }
@@ -220,29 +256,48 @@ bool droidmony_install(void (^progress)(NSString *title, double share, NSString 
     o.droidmony_para = [res stringByAppendingPathComponent:@"droidmony.para"].UTF8String;
     o.jobs = (int)MAX(2, MIN(6, NSProcessInfo.processInfo.activeProcessorCount));
     NSURL *url = [NSURL URLWithString:@(fetch::PURA70.url)];
-    std::string tag;
-    fetch::FetchGet get = [&](uint64_t at, uint64_t n, std::string &body, std::string &err) { return range(url, at, n, body, err, tag); };
+    // The ETag seen first is kept beside the resume point: a later run that finds another one starts over instead of mixing two files.
+    NSString *tag_file = [[library() stringByAppendingPathComponent:@"install"] stringByAppendingPathComponent:@"etag"];
+    [m createDirectoryAtPath:tag_file.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    std::string tag = [NSString stringWithContentsOfFile:tag_file encoding:NSUTF8StringEncoding error:nil].UTF8String ?: "";
+    if (![m fileExistsAtPath:[@(o.work.c_str()) stringByAppendingPathComponent:@"images/resume"]]) tag.clear();      // nothing to go on from: any file will do
+    fetch::FetchGet get = [&](uint64_t at, uint64_t n, std::string &body, std::string &err) { return range(url, at, n, body, err, tag, tag_file); };
     std::string w;
-    droidmony_install_state = @"installing";
+    droidmony_set_install_state(@"installing");
     bool ok = false;
+    // memory per stage, for the report: now and the most so far
+    uint64_t peak = 0; std::string stage; CFAbsoluteTime began = CFAbsoluteTimeGetCurrent(), told = 0;
     try {
-        ok = installer::run(o, get, [&](const installer::Step &s) { progress(@(s.title.c_str()), s.share, @(s.detail.c_str())); }, w);
+        ok = installer::run(o, get, [&](const installer::Step &s) {
+            @autoreleasepool {
+                uint64_t mem = footprint(); if (mem > peak) peak = mem;
+                CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+                NSString *memory = [NSString stringWithFormat:@"memory %llu MB (most %llu MB), %zu MB more allowed", mem >> 20, peak >> 20, os_proc_available_memory() >> 20];
+                if (s.stage != stage || t - told > 15) {
+                    bool fresh = s.stage != stage; stage = s.stage; told = t;
+                    progress(@"log", -1, [NSString stringWithFormat:@"harbor: install %@ after %.0f s: %@", fresh ? [@"stage " stringByAppendingString:@(s.stage.c_str())] : @"still", t - began, memory]);
+                }
+                NSString *detail = @(s.detail.c_str()) ?: @"";
+                droidmony_set_install_state([NSString stringWithFormat:@"installing, %.0f s in: %s%@ %@; %@", t - began, s.title.c_str(), s.share >= 0 ? [NSString stringWithFormat:@" %.0f%%", s.share * 100] : @"", detail, memory]);
+                progress(@(s.title.c_str()), s.share, detail);
+            }
+        }, w);
     } catch (const std::exception &e) {
         w = std::string("the installer stopped: ") + e.what();
     } catch (...) {
         w = "the installer stopped on an unexpected error";
     }
-    if (!ok) { *why = @(w.c_str()); droidmony_install_state = [@"install failed: " stringByAppendingString:*why]; return false; }
+    if (!ok) { *why = @(w.c_str()); droidmony_set_install_state([NSString stringWithFormat:@"install failed after %.0f s: %@ (memory at most %llu MB; it goes on where it stopped at the next start)", CFAbsoluteTimeGetCurrent() - began, *why, peak >> 20]); return false; }
     __block NSMutableString *signing = [NSMutableString new];
     void (^say)(NSString *) = ^(NSString *s) { progress(@"Signing HarmonyOS' programs", -1, s); [signing appendFormat:@"%@; ", s]; };
     NSString *problem = place_packs(say);
-    if (problem) { *why = problem; droidmony_install_state = [@"install failed: " stringByAppendingString:problem]; return false; }
+    if (problem) { *why = problem; droidmony_set_install_state([@"install failed: " stringByAppendingString:problem]); return false; }
     if (!debugged()) {
         problem = sign_files(pack_files(), say);
         if (problem) say([NSString stringWithFormat:@"not signed now (%@); trying again at the start", problem]);
     }
     NSString *mark = [NSString stringWithFormat:@"%s %s\n", fetch::PURA70.id, fetch::PURA70.version];
     [mark writeToFile:[droidmony_system_folder() stringByAppendingPathComponent:@".installed"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    droidmony_install_state = [NSString stringWithFormat:@"installed now (%s); %@", fetch::PURA70.version, signing];
+    droidmony_set_install_state([NSString stringWithFormat:@"installed now (%s) in %.0f s, memory at most %llu MB; %@", fetch::PURA70.version, CFAbsoluteTimeGetCurrent() - began, peak >> 20, signing]);
     return true;
 }

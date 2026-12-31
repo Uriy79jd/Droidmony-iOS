@@ -69,37 +69,55 @@ the place guest frameworks normally load from. Fallbacks, in order, shown by the
 
 ## First start: Install HarmonyOS
 
-1. **Download** (`firmware/fetch.c`): HUAWEI's `update_full_base.zip` for the Pura 70 Pro+ 7.0.0.107 (7,050,120,690 bytes) over HTTPS ranges,
-   16 x 2 MB parts at once (the CDN gives ~4 MB/s per connection), handed on in order to raw inflate; the wanted images (system, chip_prod,
-   sys_prod, vendor, cust: 7.88 GB plain) are written sparse and checked against the SHA-256 in update.bin. The zip itself is never stored.
-   Resumable per image (see Resume below); the ETag must stay the same.
-2. **Unpack** each image (`image.cc`, EROFS lz4 / ext4) into `Library/Droidmony/stock`, then delete the image; the 4.7 GB language model
-   (`/sys_prod/variant/region_comm/china/ai_model/llm`) and `/anco_hmos` are skipped as now.
-3. **Lay out** (`layout.py` port) + our `install/` files (drivers, chip, overlay, para).
+1. **Download** (`firmware/fetch.cc`): HUAWEI's `update_full_base.zip` for the Pura 70 Pro+ 7.0.0.107 (7,050,120,690 bytes) over HTTPS ranges,
+   16 x 2 MB parts at once, handed on in order to raw inflate; the wanted images (system, chip_prod, sys_prod, vendor, cust: 7.88 GB plain)
+   are written sparse and checked against the SHA-256 in update.bin. The zip itself is never stored.
+2. **Unpack each image as soon as it is whole and its sum is right** (`image.cc`, EROFS lz4 / ext4) into `Library/Droidmony/install/stock`,
+   mark `unpacked-NAME`, then delete the image, while the download waits; the 4.7 GB language model
+   (`/sys_prod/variant/region_comm/china/ai_model/llm`) and `/anco_hmos` are skipped.
+3. **Lay out** (`layout.cc`) + our `install/` files (drivers, chip, overlay, para).
 4. **Convert** every ARM64 ELF (also inside .hap/.hsp) into packs of at most 240 MB (`Frameworks/packN.framework`), `data.bin`, `index`;
-   plain files are **moved** (not copied) from `stock/` into `system/files/`.
-5. **Sign** the packs (above), write `system/.installed` with the firmware version and converter version.
+   each program is deleted from `stock/` once it is in a pack, plain files are **moved** into `system/files/`.
+5. **Sign** the packs (above), write `system/.installed`.
 6. Boot as now (`harbor_init(Library/Droidmony/system)`, programs from `HARBOR_FRAMEWORKS` = the bundle's Frameworks).
 
-Copy Report works throughout: the install writes its steps, speeds, errors and free space into the same log ring the report reads.
+On screen: the "Harbor" start animation (app/start.m) with the step, a progress bar and MB / speed / time left under it. Copy Report works
+throughout: "HarmonyOS on this phone:" shows the stage, MB, speed and memory (now, most, still allowed); the log gets a line with memory at
+every stage change and every 15 s. The app keeps the screen awake (`idleTimerDisabled`) and asks iOS for background time
+(`beginBackgroundTask`) when it goes to the background during the install.
+
+### Memory (build 6 was ended by iOS at 5.4 GB while downloading)
+Cause: `range()` in app/install.mm ran NSURLSession requests on the download's std::threads, which have no autorelease pool that is ever
+drained; every request's autoreleased task/response and its 2 MB of data lived until the thread ended, i.e. the whole download grew in
+memory at download speed (~34 MB/s, 5.4 GB at 160 s). Fixed: each try in its own `@autoreleasepool`, no URL cache, the answer copied piece by
+piece (`enumerateByteRangesUsingBlock`) into the caller's buffer; the progress callbacks also have their own pools.
+Also bounded now: at most 20 parts of 2 MB wait in the download window (was 24); the converter no longer holds every library of every
+.hap/.hsp in memory from its walk (they are noted and read again by the converting thread) and limits programs in flight by bytes
+(~3x size each, budget 192 MB; a larger program goes alone); file copies go in 1 MB pieces. Expected peak: ~120 MB downloading (parts in
+flight + NSURLSession's own buffers), tens of MB unpacking (two 64 KB windows, one 1 MB lz4 buffer, a folder at a time), converting up to
+~200 MB, or about 3x the largest program when that is bigger. Measured on Linux with test/installer-test.sh: 50 MB peak RSS for the whole
+install of the test package.
 
 ### Resume
-Simplest reliable form: each finished image is kept (checked). The deflate stream of update.bin cannot be entered in the middle without the
-32 KB window, so an interrupted download restarts the stream at the beginning of update.bin, skipping (not writing) bytes of images already
-present. Skipping still downloads them: the parts table is at update.bin's head and system (4 GB) comes first. Better (later): save the inflate
-state (window + bit position) at each image boundary, which lets a resume start at the next image's zip offset.
+Every 64 MB of update.bin written out, at the end of a deflate block, `images/resume` is written (after the open image is fsynced): the
+place in the package (packed bytes taken, and the bits of the last byte), the place in update.bin, the 32 KB inflate window, the current
+image and its running SHA-256 (zlib's zran method: `inflatePrime` + `inflateSetDictionary`). The next start reads update.bin's head (saved as
+`images/head`), skips images already unpacked, unpacks any image that was whole but not yet unpacked, and asks the server only for bytes from
+the resume point on (HTTP Range); the image's sum is still checked at its end. The ETag is kept in `install/etag`; a different one starts
+over. Marks `unpacked-NAME`, `unpacked`, `laid-out`, `converting`, `converted` keep finished steps; a conversion cut off half way (it has
+deleted packed programs) starts the whole install over. Tested on Linux (test/installer-test.sh, test/mkpackage.py: a small made-up package
+with EROFS images, cut at 6 points and resumed, also from a resume point inside a byte (bits 6), results identical to an uncut run).
 
-## Sizes, disk, time (iPhone 16, measured proxies from the Linux test machine)
+## Sizes, disk, time (iPhone 16; sizes measured on the real package on the Linux test machine)
 
 | step | disk in use (peak) | time estimate |
 |---|---|---|
-| download + write images | 7.9 GB images | 7.05 GB at 15-60 MB/s: 2-8 min (Wi-Fi) |
-| unpack images (one at a time, image deleted after) | ~13 GB (tree 10.2 GB + largest image 4 GB at the start) | 1-2 min |
-| convert | tree 10.2 GB + packs ~3 GB (plain files moved, not copied) | Python took 1794 s for 6,646 programs on 2 slow cores; C++ on 6 A18 cores: est. 1-4 min |
-| sign 12-15 packs | +0 (copy-sign-rename one at a time, +240 MB) | seconds (SHA-256 of ~3 GB) |
+| download + unpack each image at once | ~11.2 GB: tree so far 6.6 GB + sys_prod image 2.2 GB + its 2.4 GB tree | 7.05 GB at 15-60 MB/s: 2-8 min, plus unpacking 1-2 min |
+| convert | ~10.5 GB (each program deleted once packed, plain files moved) | est. 1-4 min |
+| sign 12-15 packs | +240 MB (copy-sign-rename one at a time) | seconds |
 | done | ~10.5 GB (packs ~3 GB + files ~7 GB + data.bin ~0.3 GB) | |
 
-So the phone needs about **14 GB free** to install, about 10.5 GB stays. The install screen checks free space first and says how much is missing.
+The install screen asks for 11.8 GB + 0.5 GB minus what the install already holds (was 15 GB), and says how much is missing.
 
 ## Builds
 GitHub Actions (`.github/workflows/ipa.yml`, by hand): macOS, newest Xcode; builds drivers and chip libs with zig, compiles the app with the
