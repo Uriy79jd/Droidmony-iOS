@@ -145,8 +145,6 @@ bool k_port_chip_sign(k_chip_key *k, int kind, const uint8_t *msg, size_t len, u
     unlink(m), unlink(s); return ok;
 }
 void k_port_chip_free(k_chip_key *k) { if (k->path[0]) unlink(k->path); k->path[0] = 0; }
-#endif
-
 /* the host's loaded images, for looking up an address after the run: on Linux its own maps say it all */
 void k_port_images(const char *why) {
     const char *p = getenv("HARBOR_IMAGES");
@@ -158,3 +156,6 @@ void k_port_images(const char *why) {
     if (f) fclose(f);
 }
 void harbor_note_images(void) {}
+
+#endif
+
