@@ -277,7 +277,7 @@ struct k_process {
     char comm[16]; char *exe, *cmdline; size_t cmdline_len;
     char ctx[96], exec_ctx[96];                   /* SELinux: its context, and the one its next program gets (attr/exec) */
     char oom[8]; uint64_t started;
-    k_memory *sharing; k_saved *away; _Atomic bool leaving; uint64_t since; _Atomic int pins;    /* share.c. pins: children by vfork that use the memory now */
+    k_memory *sharing; k_saved *away; _Atomic bool leaving; uint64_t since; _Atomic int pins; _Atomic int swaps_in, swaps_out; uint64_t last_in;    /* share.c. pins: children by vfork that use the memory now */
     k_timer alarm; uint64_t alarm_every;
     struct { k_timer t; bool used; int sig, tid; uint64_t value, every; k_process *p; } timers[32];
     struct k_binder *binders[4];
@@ -285,8 +285,9 @@ struct k_process {
      * ~85 ms after each fork, thousands of times, and said nothing): fresh = copied by fork and running no program of its own (an app from
      * appspawn); while fresh and young, its last calls; where it called exit */
     bool fresh;
-    struct k_call_note { uint32_t nr; int tid; uint32_t ms; int64_t r; uint64_t a[3]; char path[48]; } notes[32]; _Atomic int note_n;
-    char *exit_where;
+    struct k_call_note { uint32_t nr; int tid; uint32_t ms; int64_t r; uint64_t a[3]; char path[48]; } notes[48]; _Atomic int note_n;
+    struct k_write_note { int fd, n; uint32_t ms; int64_t r; char kind[12]; unsigned char b[16]; } writes[4]; _Atomic int write_n;     /* its last writes to anything but the log */
+    char *exit_where; char born[16];              /* born: the name of what it was copied from (appspawn) */
     k_process *next;
 };
 extern k_lock k_tasks;

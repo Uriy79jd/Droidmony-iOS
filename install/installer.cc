@@ -137,7 +137,10 @@ int main(int argc, char **argv) {
         get = [file, stop_after, &o](uint64_t at, uint64_t n, std::string &body, std::string &err) {
             if (stop_after && at + n > stop_after && at + 200000 < o.package_size) { err = "the test stops here (as if iOS ended the app)"; return false; }   // all before that byte arrives
             served += n;
-            int fd = open(file, O_RDONLY); body.resize(n); ssize_t k = pread(fd, &body[0], n, (off_t)at); close(fd);
+            int fd = -1; for (int t = 0; fd < 0 && t < 50; t++) if ((fd = open(file, O_RDONLY)) < 0) usleep(100000);
+            body.resize(n); ssize_t k = 0, r;   /* a network file system gives a big read in pieces */
+            for (int tries = 0; k < (ssize_t)n && tries < 50; ) { r = pread(fd, &body[k], n - (size_t)k, (off_t)(at + (uint64_t)k)); if (r > 0) k += r; else { tries++; usleep(100000); } }
+            close(fd);
             if (k != (ssize_t)n) { err = "short read"; return false; }
             fprintf(stderr, "  range %llu+%llu\n", (unsigned long long)at, (unsigned long long)n);
             return true;

@@ -88,18 +88,23 @@ void k_port_shm_free(int64_t h) { close((int)h); }
 bool k_port_shm_map(int64_t h, uint64_t at, uint64_t len, uint64_t off, int prot) {
     return mmap((void *)at, len, prot, MAP_SHARED | MAP_FIXED, (int)h, (off_t)off) != MAP_FAILED;
 }
+/* HARBOR_COPY_WHOLE=1: as on the iPhone, where vm_remap copies and puts back whole 16 KiB pages (port_apple.c), not only the region's own 4 KiB */
+static bool copy_whole(void) { static int w = -1; if (w < 0) w = getenv("HARBOR_COPY_WHOLE") != NULL; return w; }
 void *k_port_copy(uint64_t at, uint64_t len) {
-    char *p = mmap(NULL, len, PROT_READ | PROT_WRITE, NEVER, -1, 0);
+    uint64_t from = copy_whole() ? DOWN(at) : at, n = copy_whole() ? UP(at + len) - from : len;
+    char *p = mmap(NULL, n, PROT_READ | PROT_WRITE, NEVER, -1, 0);
     if (p == MAP_FAILED) return NULL;
     static const char zero[4096];
     char b[4096];                           /* a mapped file may end before its last page does */
-    for (uint64_t i = 0; i < len; i += 4096) if (k_copy(b, (char *)at + i, 4096) && memcmp(b, zero, 4096)) memcpy(p + i, b, 4096);
-    return p;
+    for (uint64_t i = 0; i < n; i += 4096) if (k_copy(b, (char *)from + i, 4096) && memcmp(b, zero, 4096)) memcpy(p + i, b, 4096);
+    return p + (at - from);
 }
 void k_port_copy_back(void *copy, uint64_t at, uint64_t len) {
+    uint64_t from = copy_whole() ? DOWN(at) : at, n = copy_whole() ? UP(at + len) - from : len;
+    char *c = (char *)copy - (at - from);
     char b[4096];
-    for (uint64_t i = 0; i < len; i += 4096) if (k_copy(b, (char *)at + i, 4096) && memcmp(b, (char *)copy + i, 4096)) memcpy((char *)at + i, (char *)copy + i, 4096);
-    munmap(copy, len);
+    for (uint64_t i = 0; i < n; i += 4096) if (k_copy(b, (char *)from + i, 4096) && memcmp(b, c + i, 4096)) k_copy((char *)from + i, c + i, 4096);
+    munmap(c, n);
 }
 bool k_port_move(uint64_t from, uint64_t to, uint64_t len) { return mremap((void *)from, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to) != MAP_FAILED; }
 uint64_t k_port_trim(uint64_t len) { return len; }

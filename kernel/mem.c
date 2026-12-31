@@ -692,6 +692,7 @@ const k_ops k_program_ops = { .name = "program", .read = program_read, .seek = s
 typedef struct { uint64_t at, len; void *copy; } copying;
 static void copy_out(void *arg) { copying *c = arg; c->copy = k_port_copy(c->at, c->len); }
 
+static _Atomic int odd_saves;
 k_saved *k_save_memory(k_memory *m, k_process *owner) {
     k_saved *s = calloc(1, sizeof *s);
     lock(&m->l);
@@ -703,10 +704,13 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
         const k_program *g = m->r[i].obj && !m->r[i].shared ? m->r[i].obj : NULL;
         bool ro = (m->r[i].prot & 7) == 1 && m->r[i].len <= (64ull << 20) && (!g || m->r[i].off >= g->code_size);   /* a program's data too: its RELRO is relocated */
         if (((m->r[i].prot & 3) != 3 && !ro) || m->r[i].shared) continue;
+        if (((m->r[i].at | m->r[i].len) & (PAGE - 1)) && atomic_fetch_add(&odd_saves, 1) < 12)      /* a part of a host page: the iPhone's copy takes the whole page */
+            k_say("%s[%d]: saves %#llx+%#llx %s (not whole pages of the host)", owner->comm, owner->pid, (unsigned long long)m->r[i].at, (unsigned long long)m->r[i].len, m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-");
         copying c = { m->r[i].at, m->r[i].len, NULL };
         if (!k_try(copy_out, &c)) k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
         else {
             s->copy[i] = c.copy;
+            if (!c.copy) k_say("%s[%d]: no copy of %#llx+%#llx %s: it is not put aside", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
             /* the copies lie wherever the host puts them (high up, like the address build 9's end named): which one was what */
             if (c.copy) k_journal("saved", (uint64_t)c.copy, c.len, (int)(m->r[i].prot & 3), "copy of %#llx for %s[%d] %s off %#llx", (unsigned long long)c.at, owner->comm, owner->pid,
                                   m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-", (unsigned long long)m->r[i].off);

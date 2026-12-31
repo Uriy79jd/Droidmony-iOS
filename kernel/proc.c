@@ -385,7 +385,10 @@ void k_first(void) {                        /* where a thread starts, on its own
     k_enter(t);
     k_binder_thread_gone(t);
     k_gpu_thread_gone();
-    if (t->clear_tid && !p->dying) { int zero = 0; if (k_copy((void *)t->clear_tid, &zero, 4)) k_futex_wake(t->clear_tid, 1); }
+    /* A copy that shares its addresses (an app of appspawn) and is out at the moment must not write or unmap there: that is the other's memory. */
+    k_memory *sm = p->sharing; bool in_place = !sm || sm->live == p;
+    if (t->clear_tid && !p->dying && in_place) { int zero = 0; if (k_copy((void *)t->clear_tid, &zero, 4)) k_futex_wake(t->clear_tid, 1); }
+    if (t->late_unmap[1] && !in_place) t->late_unmap[1] = 0;
     if (t->late_unmap[1]) { t->r.sp = 0; uint64_t a = t->late_unmap[0], n = t->late_unmap[1]; t->late_unmap[1] = 0; k_munmap(p->mem, a, n); }
     lock(&k_tasks);
     k_thread **q = &p->threads;
@@ -419,7 +422,7 @@ k_process *k_process_new(k_process *from) {
     for (int i = 0; i < p->nfd; i++) if (from->fd[i]) p->fd[i] = k_hold(from->fd[i]);
     unlock(&from->files_l);
     p->names = k_names_hold(from->names);
-    memcpy(p->cwd, from->cwd, sizeof p->cwd), memcpy(p->oom, from->oom, sizeof p->oom), memcpy(p->comm, from->comm, 16);
+    memcpy(p->cwd, from->cwd, sizeof p->cwd), memcpy(p->oom, from->oom, sizeof p->oom), memcpy(p->comm, from->comm, 16), memcpy(p->born, from->comm, 16);
     memcpy(p->ctx, from->ctx, sizeof p->ctx);
     p->umask = from->umask, p->caps = from->caps;
     p->uid = from->uid, p->euid = from->euid, p->suid = from->suid, p->gid = from->gid, p->egid = from->egid, p->sgid = from->sgid;
@@ -444,6 +447,7 @@ int64_t k_clone(k_thread *t) {
         if (!k_copy(pair, (void *)t->r.sp, 16) || !k_copy((void *)n->r.sp, pair, 16)) { free(n); return -L_EFAULT; }
     }
     n->tls = flags & 0x80000 ? tls : k_port_tls();
+    k_port_keep(t), n->x18 = t->x18;        /* as Linux: a new thread or copy has the x18 of the one that made it (the script engine's code keeps it in memory) */
     n->blocked = t->blocked;
     n->token = t->token, n->first_token = t->first_token;
     memcpy(n->name, t->name, 16);
@@ -701,6 +705,13 @@ void k_note_call(k_thread *t, uint64_t nr, int64_t r) {
     if (nr == 64 || nr == 206) data = t->r.x[1], len = t->r.x[2];
     else if (nr == 66 && t->r.x[2] && k_copy(iov, (void *)t->r.x[1], 16)) data = iov[0], len = iov[1];
     else if (nr == 211) { uint64_t m[3]; if (k_copy(m, (void *)t->r.x[1], 24) && k_copy(iov, (void *)m[2], 16)) data = iov[0], len = iov[1]; }
+    if (data && len && len <= 32 && (nr == 64 || nr == 66)) {      /* a short write (appspawn's child writes its 4-byte result to a pipe) */
+        struct k_write_note *w = &p->writes[(unsigned)atomic_fetch_add(&p->write_n, 1) % LEN(p->writes)];
+        w->fd = (int)t->x0, w->n = (int)len, w->ms = n->ms, w->r = r; memset(w->b, 0, sizeof w->b); strcpy(w->kind, "?");
+        k_file *f = k_fd((int)t->x0);
+        if (f) { snprintf(w->kind, sizeof w->kind, "%s", f->ops && f->ops->name ? f->ops->name : "?"); k_put(f); } else strcpy(w->kind, "closed");
+        k_copy(w->b, (void *)data, len < sizeof w->b ? (size_t)len : sizeof w->b);
+    }
     if (data && len) {
         unsigned char b[20]; size_t k = len < sizeof b ? (size_t)len : sizeof b, o = 0;
         if (k_copy(b, (void *)data, k)) {
@@ -739,8 +750,10 @@ static const char *err_name(int e) {
     return e > 0 && e < (int)LEN(names) && names[e] ? names[e] : "";
 }
 static k_lock shorts_l = K_LOCK_INIT;
-static struct { char comm[16]; int n; } short_names[48]; static int n_short_names;
-static char short_told[6][6144]; static int n_short_told;           /* the first five told, then the latest */
+/* Per name: how many, whether it came from appspawn (an app), the first three told and the latest. Build 13's report had room only for the
+ * first five deaths of all (init and sh at boot), none of the 993 ohos.sceneboard ones. */
+static struct { char comm[16]; int n; bool app; char *told[4]; } short_names[40]; static int n_short_names;
+static bool from_spawner(const k_process *p) { return !strncmp(p->born, "appspawn", 8) || !strncmp(p->born, "nwebspawn", 9) || !strncmp(p->born, "cjappspawn", 10) || !strncmp(p->born, "hybridspawn", 11) || p->uid >= 10000; }
 static void short_life(k_process *p) {
     uint64_t lived = k_now() - p->started;
     if (lived > 3000000000ull) return;
@@ -748,36 +761,72 @@ static void short_life(k_process *p) {
     int i = 0;
     while (i < n_short_names && strncmp(short_names[i].comm, p->comm, 16)) i++;
     if (i == n_short_names && i < (int)LEN(short_names)) memcpy(short_names[n_short_names++].comm, p->comm, 16);
-    int n = i < n_short_names ? ++short_names[i].n : 1;
+    int n = 1;
+    if (i < n_short_names) { n = ++short_names[i].n; short_names[i].app |= from_spawner(p); }
     unlock(&shorts_l);
-    if (n > 3 && n % 200) return;
-    char *b = malloc(6144); size_t at = 0;
-    if (p->status & 127) at += (size_t)snprintf(b + at, 6144 - at, "%.16s[%d] (uid %u, from %d) ended by signal %d after %llu ms without a program of its own (%d of this name)\n", p->comm, p->pid, p->uid, p->ppid, p->status & 127, (unsigned long long)lived / 1000000, n);
-    else at += (size_t)snprintf(b + at, 6144 - at, "%.16s[%d] (uid %u, from %d) ended with status %d after %llu ms without a program of its own (%d of this name)\n", p->comm, p->pid, p->uid, p->ppid, p->status >> 8 & 255, (unsigned long long)lived / 1000000, n);
-    if (p->exit_where) at += (size_t)snprintf(b + at, 6144 - at, "  where: %s\n", p->exit_where);
+    if (i >= n_short_names) return;
+    enum { ROOM = 7168 };
+    char *b = malloc(ROOM); size_t at = 0;
+    if (p->status & 127) at += (size_t)snprintf(b + at, ROOM - at, "%.16s[%d] (uid %u, from %d, a copy of %.16s) ended by signal %d after %llu ms without a program of its own (%d of this name)\n", p->comm, p->pid, p->uid, p->ppid, p->born, p->status & 127, (unsigned long long)lived / 1000000, n);
+    else at += (size_t)snprintf(b + at, ROOM - at, "%.16s[%d] (uid %u, from %d, a copy of %.16s) ended with status %d after %llu ms without a program of its own (%d of this name)\n", p->comm, p->pid, p->uid, p->ppid, p->born, p->status >> 8 & 255, (unsigned long long)lived / 1000000, n);
+    if (p->exit_where) at += (size_t)snprintf(b + at, ROOM - at, "  where: %s\n", p->exit_where);
+    if (p->swaps_in || p->swaps_out)        /* its memory was put aside and back (it shared it with what it was copied from) */
+        at += (size_t)snprintf(b + at, ROOM - at, "  taken out %d times, brought back %d times, the last %llu ms after the fork, %llu ms before its end\n", atomic_load(&p->swaps_out), atomic_load(&p->swaps_in),
+                               p->last_in > p->started ? (unsigned long long)(p->last_in - p->started) / 1000000 : 0ull, p->last_in ? (unsigned long long)(k_now() - p->last_in) / 1000000 : 0ull);
+    else at += (size_t)snprintf(b + at, ROOM - at, "  never taken out (its memory stayed in place)\n");
+    int wn = atomic_load(&p->write_n);
+    if (wn) {
+        at += (size_t)snprintf(b + at, ROOM - at, "  its last short writes (ms, fd kind, bytes = result; appspawn's child writes its result, an int, to a pipe):");
+        for (int k = wn > (int)LEN(p->writes) ? wn - (int)LEN(p->writes) : 0; k < wn; k++) {
+            const struct k_write_note *w = &p->writes[(unsigned)k % LEN(p->writes)];
+            at += (size_t)snprintf(b + at, ROOM - at, " [%u ms fd %d %s %d bytes ", w->ms, w->fd, w->kind, w->n);
+            for (int j = 0; j < w->n && j < (int)sizeof w->b; j++) at += (size_t)snprintf(b + at, ROOM - at, "%02x", w->b[j]);
+            if (w->n == 4) { int32_t v; memcpy(&v, w->b, 4); at += (size_t)snprintf(b + at, ROOM - at, " (%d = %#x)", v, (unsigned)v); }
+            at += (size_t)snprintf(b + at, ROOM - at, " = %lld]", (long long)w->r);
+        }
+        at += (size_t)snprintf(b + at, ROOM - at, "\n");
+    }
     int total = atomic_load(&p->note_n), first = total > (int)LEN(p->notes) ? total - (int)LEN(p->notes) : 0;
-    at += (size_t)snprintf(b + at, 6144 - at, "  its last %d calls of %d (ms after the fork, thread, call(arguments) = result):\n", total - first, total);
-    for (int k = first; k < total && at < 6000; k++) {
+    at += (size_t)snprintf(b + at, ROOM - at, "  its last %d calls of %d (ms after the fork, thread, call(arguments) = result):\n", total - first, total);
+    for (int k = first; k < total && at < ROOM - 200; k++) {
         const struct k_call_note *c = &p->notes[(unsigned)k % LEN(p->notes)];
         char rv[24]; if (c->r > 0xffff) snprintf(rv, sizeof rv, "%#llx", (unsigned long long)c->r); else snprintf(rv, sizeof rv, "%lld", (long long)c->r);
-        at += (size_t)snprintf(b + at, 6144 - at, "  %c %u %d %u(%#llx, %#llx, %#llx) = %s %s%s%s\n", c->r < 0 && c->r > -4096 ? '!' : ' ', c->ms, c->tid, c->nr,
+        at += (size_t)snprintf(b + at, ROOM - at, "  %c %u %d %u(%#llx, %#llx, %#llx) = %s %s%s%s\n", c->r < 0 && c->r > -4096 ? '!' : ' ', c->ms, c->tid, c->nr,
                                (unsigned long long)c->a[0], (unsigned long long)c->a[1], (unsigned long long)c->a[2], rv, c->r < 0 && c->r > -4096 ? err_name((int)-c->r) : "", c->path[0] ? " " : "", c->path);
     }
-    if (at >= 6144) at = 6143;
+    if (at >= ROOM) at = ROOM - 1;
     b[at] = 0;
+    bool say = n <= 3 || n % 200 == 0;
     lock(&shorts_l);
-    int slot = n_short_told < 5 ? n_short_told++ : 5;
-    memcpy(short_told[slot], b, at + 1);
+    int slot = n <= 3 ? n - 1 : 3;          /* the first three stay, the fourth is always the latest */
+    char *old = short_names[i].told[slot]; short_names[i].told[slot] = b;
     unlock(&shorts_l);
-    for (char *l = b, *e; *l; l = e + 1) { e = strchr(l, '\n'); if (!e) break; *e = 0; k_say("short life: %s", l); }
-    free(b);
+    free(old);
+    if (say) {
+        char *c = strdup(b);
+        for (char *l = c, *e; l && *l; l = e + 1) { e = strchr(l, '\n'); if (!e) break; *e = 0; k_say("short life: %s", l); }
+        free(c);
+    }
 }
+/* Apps (copies of appspawn) first, each with its first three and its latest; then the rest. What does not fit is left out, said so. */
 void harbor_short_lives(char *text, size_t room) {
     size_t at = 0; *text = 0;
     lock(&shorts_l);
-    for (int i = 0; i < n_short_names && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s%.16s %d times", i ? ", " : "", short_names[i].comm, short_names[i].n);
+    for (int i = 0; i < n_short_names && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s%.16s %d times%s", i ? ", " : "", short_names[i].comm, short_names[i].n, short_names[i].app ? " (app)" : "");
     if (at < room) at += (size_t)snprintf(text + at, room - at, n_short_names ? "\n" : "none\n");
-    for (int i = 0; i < n_short_told && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s%s", i == 5 ? "the latest:\n" : "", short_told[i]);
+    /* first pass: each app's first and latest; second: the other two of each app; third: the rest */
+    int order[3][4] = { { 0, 3, -1, -1 }, { 1, 2, -1, -1 }, { 0, 1, 2, 3 } };
+    for (int pass = 0; pass < 3; pass++)
+        for (int i = 0; i < n_short_names; i++) {
+            if ((pass < 2) != short_names[i].app) continue;
+            for (int k = 0; k < 4 && order[pass][k] >= 0; k++) {
+                int s = order[pass][k]; const char *b = short_names[i].told[s];
+                if (!b) continue;
+                size_t l = strlen(b);
+                if (at + l + 64 >= room) { if (at + 64 < room) at += (size_t)snprintf(text + at, room - at, "(%.16s #%d left out: no room)\n", short_names[i].comm, s + 1); continue; }
+                at += (size_t)snprintf(text + at, room - at, "%s%s", s == 3 ? "the latest: " : "", b);
+            }
+        }
     unlock(&shorts_l);
 }
 

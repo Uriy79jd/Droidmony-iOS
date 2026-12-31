@@ -52,12 +52,14 @@ static bool take_out(k_memory *m, k_process *p) {
         struct timespec s = { 0, 20000 }; nanosleep(&s, NULL);
     }
     p->away = k_save_memory(m, p);
+    atomic_fetch_add(&p->swaps_out, 1);
     m->live = NULL;
     return true;
 }
 static void bring_in(k_memory *m, k_process *p) {
     k_restore_memory(m, p->away);
-    p->away = NULL, p->since = k_now(), m->live = p, m->rests = 0;
+    p->away = NULL, p->since = p->last_in = k_now(), m->live = p, m->rests = 0;
+    atomic_fetch_add(&p->swaps_in, 1);
     k_thaw(p);
 }
 

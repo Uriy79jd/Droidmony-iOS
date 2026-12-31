@@ -233,7 +233,7 @@ static char busy[24][400]; static int busy_at;
 static void note(void) {
     static os_unfair_lock one = OS_UNFAIR_LOCK_INIT; os_unfair_lock_lock(&one);
     uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    static char list[NOTES / 2], missing[NOTES / 8], uses[4096], sampled[16384], refused[4096], shorts[16384], apps[24576];
+    static char list[NOTES / 2], missing[NOTES / 8], uses[4096], sampled[16384], refused[4096], shorts[40960], apps[24576];
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
