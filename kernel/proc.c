@@ -401,7 +401,7 @@ void k_first(void) {                        /* where a thread starts, on its own
     k_host_leave();
 }
 
-static void free_process(k_process *p) { free(p->exe), free(p->cmdline), free(p->fd), free(p->cloexec), free(p->exit_where), free(p); }
+static void free_process(k_process *p) { for (int i = 0; i < p->made_n; i++) free(p->made[i]); free(p->exe), free(p->cmdline), free(p->fd), free(p->cloexec), free(p->exit_where), free(p); }
 
 k_process *k_process_new(k_process *from) {
     k_process *p = calloc(1, sizeof *p);

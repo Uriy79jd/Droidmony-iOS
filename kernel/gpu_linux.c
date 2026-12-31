@@ -362,6 +362,22 @@ static int64_t show_surface(surface *s, image *i) {
         if (i->swapped) memcpy(o, p, (size_t)w * 4);
         else for (int x = 0; x < w; x++) o[4 * x] = p[4 * x + 2], o[4 * x + 1] = p[4 * x + 1], o[4 * x + 2] = p[4 * x], o[4 * x + 3] = p[4 * x + 3];
     }
+    /* HARBOR_WINDOW_PICTURES=DIR (Linux tests): what a program drew into its window, as DIR/wNNNN-WxH.ppm, the first 3 of each size
+     * and then one every 5 s (the screen picture shows only what the composer put together) */
+    static const char *wdir; static int wn; static uint64_t wlast; static int wsizes[8][3];
+    if (!wdir) wdir = getenv("HARBOR_WINDOW_PICTURES") ? getenv("HARBOR_WINDOW_PICTURES") : "";
+    if (*wdir && w > 1 && h > 1) {
+        int k = 0; while (k < 8 && wsizes[k][0] && (wsizes[k][0] != w || wsizes[k][1] != h)) k++;
+        if (k < 8 && !wsizes[k][0]) wsizes[k][0] = w, wsizes[k][1] = h;
+        bool want = (k < 8 && wsizes[k][2] < 3) || k_now() - wlast > 5000000000ull;
+        if (want && wn < 400) {
+            if (k < 8) wsizes[k][2]++;
+            wlast = k_now();
+            char pn[1200]; snprintf(pn, sizeof pn, "%s/w%04d-%dx%d.ppm", wdir, wn++, w, h);
+            FILE *o = fopen(pn, "wb");
+            if (o) { fprintf(o, "P6 %d %d 255\n", w, h); for (int y = h - 1; y >= 0; y--) for (int x = 0; x < w; x++) { const uint8_t *p = all + ((size_t)y * (size_t)w + (size_t)x) * 4; putc(p[0], o), putc(p[1], o), putc(p[2], o); } fclose(o); }
+        }
+    }
     free(all);
     k_drawn(from, k_now());
     glBindFramebuffer(READ_FB, (GLuint)read), glBindBuffer(PIXEL_PACK, (GLuint)pack), glPixelStorei(PACK_ROW_LENGTH, row), glPixelStorei(PACK_ALIGNMENT, align);

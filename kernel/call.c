@@ -184,9 +184,9 @@ static int64_t misc(uint64_t nr, const uint64_t *a, k_thread *t) {
     case 142: k_say("the system asked to restart or switch off (%#llx)", (unsigned long long)a[2]); if (a[2] == 0x89ABCDEF || a[2] == 0) return 0; lock(&k_tasks); for (k_process *q = k_processes; q; q = q->next) if (!q->zombie) k_exit_process(q, 9); unlock(&k_tasks); return 0;
     case 143: if ((int)a[0] != -1) p->gid = (uint32_t)a[0]; if ((int)a[1] != -1) p->egid = p->sgid = (uint32_t)a[1]; return 0;
     case 144: p->gid = p->egid = p->sgid = (uint32_t)a[0]; return 0;
-    case 145: if ((int)a[0] != -1) p->uid = (uint32_t)a[0]; if ((int)a[1] != -1) p->euid = p->suid = (uint32_t)a[1]; return 0;
-    case 146: p->uid = p->euid = p->suid = (uint32_t)a[0]; return 0;
-    case 147: if ((int)a[0] != -1) p->uid = (uint32_t)a[0]; if ((int)a[1] != -1) p->euid = (uint32_t)a[1]; if ((int)a[2] != -1) p->suid = (uint32_t)a[2]; return 0;
+    case 145: if ((int)a[0] != -1) p->uid = (uint32_t)a[0]; if ((int)a[1] != -1) p->euid = p->suid = (uint32_t)a[1]; if (p->made_n) k_app_dirs_own(p); return 0;
+    case 146: p->uid = p->euid = p->suid = (uint32_t)a[0]; if (p->made_n) k_app_dirs_own(p); return 0;
+    case 147: if ((int)a[0] != -1) p->uid = (uint32_t)a[0]; if ((int)a[1] != -1) p->euid = (uint32_t)a[1]; if ((int)a[2] != -1) p->suid = (uint32_t)a[2]; if (p->made_n) k_app_dirs_own(p); return 0;
     case 148: *(uint32_t *)a[0] = p->uid, *(uint32_t *)a[1] = p->euid, *(uint32_t *)a[2] = p->suid; return 0;
     case 149: if ((int)a[0] != -1) p->gid = (uint32_t)a[0]; if ((int)a[1] != -1) p->egid = (uint32_t)a[1]; if ((int)a[2] != -1) p->sgid = (uint32_t)a[2]; return 0;
     case 150: *(uint32_t *)a[0] = p->gid, *(uint32_t *)a[1] = p->egid, *(uint32_t *)a[2] = p->sgid; return 0;

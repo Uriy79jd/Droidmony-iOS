@@ -272,8 +272,10 @@ static void told(const k_place *p) {
     fprintf(to, "%c %s\n", p->stock->kind, p->stock->path);
 }
 static int64_t at_place_(int64_t dir, uint64_t name, uint64_t flags, bool follow, k_place *p);
+static bool make_app_dirs(const char *r);
 static int64_t at_place(int64_t dir, uint64_t name, uint64_t flags, bool follow, k_place *p) {
     int64_t r = at_place_(dir, name, flags, follow, p);
+    if (r >= 0 && !p->kind && !strncmp(p->real, "/data/app/el", 12) && make_app_dirs(p->real)) r = at_place_(dir, name, flags, follow, p);
     if (r >= 0) told(p);
     return r;
 }
@@ -638,6 +640,60 @@ static int64_t change_attr(k_place *p, const uint32_t *mode, const uint32_t *uid
     }
     k_notify(p->real, IN_L_ATTRIB, 0);
     return 0;
+}
+
+
+/* An app's own data folders, /data/app/el1..el5/USER/{base,database,log}/BUNDLE, are made by the bundle manager (installs) when an app is
+ * installed or a user is added. appspawn's copy for the app binds them into its sandbox; when one that must be there is not (el1 base and
+ * database), it gives up the start with APPSPAWN_SANDBOX_MOUNT_FAIL (0x0D000008) and ends, and the app is asked for again at once: build 14 on
+ * the phone (ohos.sceneboard 2513 times, a black screen), where none of these folders were there. So when a fresh copy of appspawn looks for
+ * such a folder and it is not there, Harbor makes the bundle's folders as installd would: every one of el1..el5 x base/database (and el2's
+ * log) whose folder of all apps' folders (/data/app/elN/USER/KIND) is there, and nothing else. They are root's until that copy takes the
+ * app's uid (k_app_dirs_own), as installd makes them the app's: base uid:gid 0700, database uid:ddms 2770, log uid:log 0770. */
+static _Atomic int app_dirs_made;
+static bool make_app_dirs(const char *r) {
+    k_process *p = k_self() ? PROC : NULL;
+    if (!p || !p->fresh || p->uid || (strncmp(p->born, "appspawn", 8) && strncmp(p->born, "nwebspawn", 9) && strncmp(p->born, "cjappspawn", 10) && strncmp(p->born, "hybridspawn", 11))) return false;
+    unsigned el, user; int n = 0;
+    if (sscanf(r, "/data/app/el%u/%u/%n", &el, &user, &n) != 2 || !n || el < 1 || el > 5) return false;
+    const char *kind = r + n, *slash = strchr(kind, '/');
+    if (!slash) return false;
+    size_t kn = (size_t)(slash - kind);
+    if (!((kn == 4 && !strncmp(kind, "base", 4)) || (kn == 8 && !strncmp(kind, "database", 8)) || (kn == 3 && !strncmp(kind, "log", 3)))) return false;
+    char b[256]; const char *leaf = slash + 1; size_t ln = strcspn(leaf, "/");
+    if (!ln || ln >= sizeof b || (leaf[0] == '.' && (ln == 1 || (ln == 2 && leaf[1] == '.')))) return false;
+    if (leaf[ln] && leaf[ln + 1]) return false;            /* only the bundle's folder itself (or with a / after it) */
+    snprintf(b, sizeof b, "%.*s", (int)ln, leaf);
+    bool any = false;
+    static const char *const kinds[] = { "base", "database", "log" };
+    for (unsigned e = 1; e <= 5; e++) for (int k = 0; k < 3; k++) {
+        if (k == 2 && e != 2) continue;
+        char up[NAME], full[NAME], h[NAME * 2]; struct stat st;
+        snprintf(up, sizeof up, "/data/app/el%u/%u/%s", e, user, kinds[k]);
+        if (!host_path(up, h) || lstat(h, &st) || !S_ISDIR(st.st_mode)) continue;
+        snprintf(full, sizeof full, "%s/%s", up, b);
+        if (!host_path(full, h) || !lstat(h, &st) || mkdir(h, 0700)) continue;
+        k_attr a = { k == 1 ? 042770u : k == 2 ? 040770u : 040700u, 0, 0, 0 };
+        SETX(h, OURS, &a, sizeof a);
+        k_notify(full, IN_L_CREATE | IN_L_ISDIR, 0);
+        if (p->made_n < (int)LEN(p->made)) p->made_kind[p->made_n] = "bdl"[k], p->made[p->made_n++] = strdup(full);
+        any = true;
+        k_missing("app folder the bundle manager had not made (Harbor made it)", user, e);     /* counted in the report's "not there" list */
+        if (atomic_fetch_add(&app_dirs_made, 1) < 48) k_say("made the app folder %s for %s (the bundle manager had not made it)", full, p->comm);
+    }
+    return any;
+}
+void k_app_dirs_own(k_process *p) {
+    if (p->euid < 10000) return;
+    for (int i = 0; i < p->made_n; i++) {
+        char h[NAME * 2]; k_attr a;
+        if (host_path(p->made[i], h) && GETX(h, OURS, &a, sizeof a) == sizeof a) {
+            a.uid = p->euid, a.gid = p->made_kind[i] == 'd' ? 3012 : p->made_kind[i] == 'l' ? 1007 : p->egid;
+            SETX(h, OURS, &a, sizeof a);
+        }
+        free(p->made[i]);
+    }
+    p->made_n = 0;
 }
 
 static int64_t mount(uint64_t src, uint64_t at, uint64_t type, uint64_t flags) {

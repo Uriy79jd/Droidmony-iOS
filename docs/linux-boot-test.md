@@ -65,3 +65,17 @@ concurrentTaskService, netmanager, netsysnative, powermgr, avsessionservice, ren
 appfwk; also composer_host and bootanimation.ready. Missing: account, huksService, wms, launcher, lockscreen. render_service runs and the
 display driver shows frames (2 frames of 1080x2340, black: nothing visible drawn yet). Still ending: rgm_engine (the Android container's,
 signal 11 in /system/bin/sh), several short-lived children killed by init (signal 9).
+
+## 2026-12-31: build 15, apps' data folders (the phone's black screen of builds 12-14)
+On the phone every app appspawn started (ohos.sceneboard 2513 times in one run, settingsdata, location, ...) wrote 0x0D000008 to appspawn's
+pipe and ended ~50-120 ms after the fork. 0x0D000008 is APPSPAWN_SANDBOX_MOUNT_FAIL (startup_appspawn util/include/appspawn_utils.h:
+APPSPAWN_SYSTEM_ERROR 0xD000000 + 8). Its calls: /data/app/el2/USER/log/BUNDLE not there, the bind of it ENOENT, /data/app/el1/USER/database/BUNDLE
+not there (that one is "check-action-status": "true" in /system/etc/sandbox/appdata-sandbox.json, as el1 base), give up. The bundle manager
+makes these folders (installd CreateBundleDataDir) at install and when a user is added; on a Linux reboot it makes missing ones again, on the
+phone it did not (its first starts, builds 8-11, were ended by iOS while it installed the system's apps).
+Reproduced on Linux (16 KiB pages, no JIT, HARBOR_COPY_WHOLE=1): the folders of four bundles kept away during the boot (work/fw/deleter.sh)
+give the phone's calls exactly, 0x0D000008, 73-118 ms lives. kernel/vfs.c now makes a bundle's folders when a fresh copy of appspawn looks for
+one that is not there (el1..el5 x base/database, el2 log, only where /data/app/elN/USER/KIND is there), owned by the app once it takes its uid.
+They show in the report's "not there" list ("app folder the bundle manager had not made"). Linux tests: HARBOR_PICTURES=DIR (screen every 5 s)
+and HARBOR_WINDOW_PICTURES=DIR (what programs drew into windows). The screen on Linux is still black: render_service puts 2-3 pictures on it
+in a whole boot, all black, and SceneBoard's window pictures are empty - the next thing to find.

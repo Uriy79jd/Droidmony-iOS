@@ -287,6 +287,9 @@ struct k_process {
     bool fresh;
     struct k_call_note { uint32_t nr; int tid; uint32_t ms; int64_t r; uint64_t a[3]; char path[48]; } notes[48]; _Atomic int note_n;
     struct k_write_note { int fd, n; uint32_t ms; int64_t r; char kind[12]; unsigned char b[16]; } writes[4]; _Atomic int write_n;     /* its last writes to anything but the log */
+    /* vfs.c: folders of an app's data (/data/app/elN/USER/KIND/BUNDLE) that Harbor made when appspawn bound one that was not there
+     * (build 14: none were, on the phone); they become the app's once this copy takes the app's uid */
+    char *made[8]; char made_kind[8]; int made_n;
     char *exit_where; char born[16];              /* born: the name of what it was copied from (appspawn) */
     k_process *next;
 };
@@ -304,6 +307,7 @@ int64_t k_wait(int pid, int options, k_ended *out);
 int64_t k_exit_thread(int status);
 void k_note_call(k_thread *t, uint64_t nr, int64_t r);   /* proc.c: a fresh copy's calls, and where it ends */
 void k_note_exit(k_thread *t);
+void k_app_dirs_own(k_process *p);       /* vfs.c: after a change of uid */
 void k_app_said(const k_process *from, const char *line);   /* harbor.c: what apps (fresh copies) tell the log, for the report */
 int k_task_id(void);
 int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value);
