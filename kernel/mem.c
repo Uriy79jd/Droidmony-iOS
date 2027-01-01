@@ -217,13 +217,65 @@ static void arena_back(uint64_t a, uint64_t b) {
     ar.in_use = ar.in_use > b - a ? ar.in_use - (b - a) : 0, ar.back++;
     k_unlock_host(&ar_l);
 }
-/* What goes of [a, b): back into the arena where it lies there, unmapped elsewhere. */
+/* ---- memory a program gave back stays without rights for a while before the host may have it (build 22) ----
+ * Programs and Harbor share one address space, and the host reuses freed addresses first: a program's stale pointer into memory it had
+ * unmapped then wrote into whatever of Harbor's came there (builds 20/21 on the iPhone: a host thread's saved x21, Harbor+0x35704). Held
+ * without rights, such a write faults and the program gets SIGSEGV, as on Linux. The oldest go back to the host once more than QUAR_BYTES or
+ * QUAR_N places are held; a program that maps over one with MAP_FIXED gets it at once (unquarantine). */
+#ifdef __APPLE__
+enum { QUAR_N = 4096 };
+#else
+enum { QUAR_N = 256 };                      /* the Linux harness' 65,530 mappings (boot 22C: 1024 held ate its last room) */
+#endif
+#define QUAR_BYTES (1ull << 30)
+static struct { uint64_t a, b; } quar[QUAR_N]; static int quar_head, quar_n; static uint64_t quar_bytes, quar_given, quar_dropped; static k_lock quar_l = K_LOCK_INIT;
+static int no_quarantine = -1;
+void harbor_quarantine(char *text, size_t room);
+static void quarantine(uint64_t a, uint64_t b) {
+    if (no_quarantine < 0) no_quarantine = getenv("HARBOR_TEST_NO_QUARANTINE") != NULL;        /* test/hostguard-test.sh: as build 21 */
+    if (no_quarantine || mmap((void *)a, b - a, PROT_NONE, ANON, -1, 0) == MAP_FAILED) { munmap((void *)a, b - a); return; }
+    for (;;) {
+        uint64_t x = 0, y = 0;
+        k_lock_host(&quar_l);
+        if (quar_n < QUAR_N && quar_bytes + (b - a) <= QUAR_BYTES) { int i = (quar_head + quar_n) % QUAR_N; quar[i].a = a, quar[i].b = b, quar_n++, quar_bytes += b - a, quar_given++; k_unlock_host(&quar_l); return; }
+        if (!quar_n) { k_unlock_host(&quar_l); munmap((void *)a, b - a); return; }        /* greater than all of it */
+        x = quar[quar_head].a, y = quar[quar_head].b, quar_bytes -= y - x, quar_head = (quar_head + 1) % QUAR_N, quar_n--;
+        k_unlock_host(&quar_l);
+        if (x < y) munmap((void *)x, y - x);
+    }
+}
+static void unquarantine(uint64_t at, uint64_t len) {
+    k_lock_host(&quar_l);
+    if (!quar_n) { k_unlock_host(&quar_l); return; }
+    for (int k = 0; k < quar_n; k++) {
+        int i = (quar_head + k) % QUAR_N;
+        if (quar[i].a < quar[i].b && quar[i].a < at + len && quar[i].b > at) { munmap((void *)quar[i].a, quar[i].b - quar[i].a); quar_bytes -= quar[i].b - quar[i].a; quar[i].a = quar[i].b = 0; }
+    }
+    k_unlock_host(&quar_l);
+}
+/* When a place cannot be found (or the Linux harness' 65,530 host mappings are used up), everything held goes back to the host first:
+ * holding is a guard, never a reason for a program's mmap to fail (Linux boot 22C: loaders dereferenced MAP_FAILED in a 'no place' storm). */
+static bool quar_give_up(void) {
+    k_lock_host(&quar_l);
+    int n = 0; uint64_t bytes = quar_bytes;
+    while (quar_n) { uint64_t x = quar[quar_head].a, y = quar[quar_head].b; quar_head = (quar_head + 1) % QUAR_N, quar_n--; if (x < y) munmap((void *)x, y - x), n++; }
+    quar_bytes = 0, quar_dropped += n;
+    k_unlock_host(&quar_l);
+    if (n) k_say("memory given back and held without rights: %llu MB in %d places given to the host at once (no place otherwise)", (unsigned long long)bytes >> 20, n);
+    return n > 0;
+}
+void harbor_quarantine(char *text, size_t room) {
+    k_lock_host(&quar_l);
+    snprintf(text, room, "memory given back and held without rights: %llu MB in %d places (%llu in all, %llu given to the host early)", (unsigned long long)quar_bytes >> 20, quar_n, (unsigned long long)quar_given, (unsigned long long)quar_dropped);
+    k_unlock_host(&quar_l);
+}
+/* What goes of [a, b): back into the arena where it lies there, held without rights for a while elsewhere. */
 static void release(uint64_t a, uint64_t b) {
     uint64_t x = MAX(a, ar.lo), y = MIN(b, ar.hi);
-    if (!ar.lo || x >= y) { munmap((void *)a, b - a); return; }
-    if (a < x) munmap((void *)a, x - a);
+    if (!ar.lo || x >= y) { quarantine(a, b); return; }
+    if (a < x) quarantine(a, x);
     arena_back(x, y);
-    if (y < b) munmap((void *)y, b - y);
+    if (y < b) quarantine(y, b);
 }
 /* Before something else finds no place: the top of the arena's free parts, a GB or more, for everybody. */
 static bool arena_give_up(uint64_t len) {
@@ -253,6 +305,8 @@ void harbor_great_places(char *text, size_t room) {
     uint64_t again = k_uncopied_again();
     size_t n = strlen(text);
     if (again && n < room) snprintf(text + n, room - n, "; forks refused at once, memory that could not be put aside before: %llu", (unsigned long long)again);
+    n = strlen(text);
+    if (n + 2 < room) { text[n] = ';', text[n + 1] = ' '; harbor_quarantine(text + n + 2, room - n - 2); }
 }
 
 /* k_port_reserve anywhere; Linux tests (HARBOR_TEST_NO_BIG_PLACE=1): as on the phone after a while, no piece of 256 MB or more outside */
@@ -458,6 +512,7 @@ void harbor_code_places(char *text, size_t room) {
 /* ---- putting things into reserved places ---- */
 static bool zero(uint64_t at, uint64_t len, int prot) {
     if (!len || mmap((void *)at, len, prot, ANON, -1, 0) != MAP_FAILED) return true;
+    if (errno == ENOMEM && quar_give_up() && mmap((void *)at, len, prot, ANON, -1, 0) != MAP_FAILED) return true;
     k_say("no memory at %#llx+%#llx for %d: %s", (unsigned long long)at, (unsigned long long)len, prot, strerror(errno));
     return false;
 }
@@ -640,6 +695,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
     if (fixed) {
         if ((flags & L_MAP_FIXED_NOREPLACE) && owned(m, base, len)) return -L_EEXIST;
         if (!wholly_owned(m, base, len)) {
+            unquarantine(base, len);
             if (!k_port_reserve(base, len) && !(unhold(base, len) && k_port_reserve(base, len))) {
                 if (owned(m, base, len)) {                  /* partly ours: the rest piece by piece */
                     for (uint64_t a = base; a < base + len; a += PAGE)
@@ -661,8 +717,8 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             kept_place = base != 0;
         }
         if (!base && anon && !shared && !(p & 4) && len >= BIG) base = arena_take(len, !(len & (len - 1)) ? len : PAGE);
-        if (!base && at && at % PAGE == 0) base = (uint64_t)k_port_reserve(at, len);
-        while (!base && !(base = (uint64_t)port_reserve_any(len)) && arena_give_up(len)) { }
+        if (!base && at && at % PAGE == 0) { unquarantine(at, len); base = (uint64_t)k_port_reserve(at, len); }
+        while (!base && !(base = (uint64_t)port_reserve_any(len)) && (quar_give_up() || arena_give_up(len))) { }
         if (!base) { k_say("%s[%d]: no place for %llu MB", PROC->comm, PROC->pid, (unsigned long long)len >> 20); k_port_addresses(); return -L_ENOMEM; }
     }
     if (len >= 1ull << 30) k_say("%s[%d]: %llu MB of addresses at %#llx, asked for at %#llx", PROC->comm, PROC->pid, (unsigned long long)len >> 20, (unsigned long long)base, (unsigned long long)at);
@@ -810,7 +866,7 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
     if (len <= old && !(flags & 2)) { if (len < old) k_munmap(m, at + len, old - len); return (int64_t)at; }
     if (r.obj && r.shared) return -L_ENOMEM;
     if (r.prot & 4) return -L_ENOMEM;       /* a program's code: moved, it would be a copy, which cannot run (a JIT's code is never listed so) */
-    if (!(flags & 2) && k_port_reserve(at + old, len - old)) {
+    if (!(flags & 2) && (unquarantine(at + old, len - old), k_port_reserve(at + old, len - old))) {
         if (!zero(at + old, len - old, (int)(r.prot & 3))) return -L_ENOMEM;
         k_region n = { .at = at + old, .len = len - old, .prot = r.prot & 3 };
         lock(&m->l); note(m, n); unlock(&m->l);

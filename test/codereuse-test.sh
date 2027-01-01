@@ -18,7 +18,8 @@ for way in kept old; do
     echo "== $way"
     rm -rf "$t/root"; mkdir -p "$t/root"
     k=; [ $way = old ] && k=0
-    env HARBOR_HOST_PAGE=16384 HARBOR_NO_JIT=1 HARBOR_IOS_CODE=1 ${k:+HARBOR_KEEP_CODE=$k} HARBOR_SAY_PLACES=1 timeout 100 "$run" "$t/sys" "$t/root" /system/bin/prog > "$t/out-$way.txt" 2>&1 || true
+    # (HARBOR_TEST_NO_QUARANTINE: memory given back is unmapped at once, as before build 22, so the count is of code places only)
+    env HARBOR_HOST_PAGE=16384 HARBOR_NO_JIT=1 HARBOR_IOS_CODE=1 HARBOR_TEST_NO_QUARANTINE=1 ${k:+HARBOR_KEEP_CODE=$k} HARBOR_SAY_PLACES=1 timeout 100 "$run" "$t/sys" "$t/root" /system/bin/prog > "$t/out-$way.txt" 2>&1 || true
     grep -E "CODEREUSE|==== host|iOS would end|cannot place" "$t/out-$way.txt" | head -6
     maps=$(grep -o "host mappings [0-9]*" "$t/out-$way.txt" | grep -o "[0-9]*$" || echo 0)
     if [ $way = kept ]; then
