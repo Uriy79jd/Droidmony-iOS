@@ -139,40 +139,125 @@ void k_check_memory(k_memory *m) {
 void k_check_memory(k_memory *m) { (void)m; }
 #endif
 
-/* ---- room for the web engine ---- */
-/* Every program that shows web pages wants 8 GB of addresses in one piece, at a multiple of 8 GB, and ends itself without them. Once everything
- * runs, an iPhone app's addresses have free parts enough, but none as long as that. So a few are kept from the start, and taken back after use. */
-#define ROOM (8ull << 30)
-static struct { uint64_t at; bool held; } rooms[4];
-static k_lock rooms_lock = K_LOCK_INIT;
+/* ---- a place for great reservations ----
+ * Programs ask for great pieces of addresses that they fill bit by bit: ArkTS' heap 768 MB without rights at each app's start (libark_jsruntime;
+ * "mmap failed with error code: Out of memory" ends the app with SIGABRT), the web engine 8 GB at a multiple of 8 GB. On the iPhone HarmonyOS
+ * has some 63 GB of addresses, and code that was placed there once stays where it is for good (kept code, below), in tens of thousands of
+ * places: after a minute or two no free part is 768 MB long, though 15 GB are free (build 19: the startup guide, settings, clock, input method
+ * and every other ArkTS app ended at their start; "no place for 768 MB", "address space: 18614 MB free, 4129 MB in one piece", that piece the
+ * 4 GB at 0 that iOS never gives). So one great part is kept from the start for those alone, and what they give back goes back into it; code
+ * never lands there unless a program maps it into its own piece. Before anything else finds no place at all, the top of it is given up a GB
+ * at a time. */
+#define BIG (256ull << 20)                  /* a reservation this great comes from the arena */
+#define SLICE (1ull << 30)
+typedef struct { uint64_t at, end; } k_span;
+static struct { uint64_t lo, hi; k_span *f; int n, cap; uint64_t in_use, peak, given_up, taken, refused, back; } ar;
+static k_lock ar_l = K_LOCK_INIT;
+static bool arena_off(void) {
+#ifdef __linux__
+    static int o = -1; if (o < 0) o = getenv("HARBOR_NO_ARENA") != NULL;    /* tests: as build 19 */
+    return o;
+#else
+    return false;
+#endif
+}
 void k_rooms_keep(void) {
-    k_lock_host(&rooms_lock);
+    k_lock_host(&ar_l);
     static bool tried;
-    for (int i = 0; i < (int)LEN(rooms); i++) if (!rooms[i].held && (rooms[i].at || !tried)) {
-        uint64_t at = (uint64_t)k_port_reserve(rooms[i].at, ROOM);
-        if (!tried) k_say("room for the web engine: %#llx", (unsigned long long)at);
-        if (at) rooms[i].at = at, rooms[i].held = true;
+    if (!tried && !arena_off()) {
+        tried = true;
+        for (uint64_t len = 32ull << 30; len >= 8ull << 30 && !ar.lo; len >>= 1) {
+            uint64_t at = (uint64_t)k_port_reserve(0, len);        /* at a multiple of its size (port_*.c) */
+            if (!at) continue;
+            ar.lo = at, ar.hi = at + len;
+            ar.f = malloc(sizeof *ar.f * (size_t)(ar.cap = 64)), ar.f[0] = (k_span){ at, at + len }, ar.n = 1;
+        }
+        k_say("place for great reservations (ArkTS' heaps, the web engine): %#llx+%llu MB", (unsigned long long)ar.lo, (unsigned long long)(ar.hi - ar.lo) >> 20);
     }
     tried = true;
-    k_unlock_host(&rooms_lock);
+    k_unlock_host(&ar_l);
 }
-static uint64_t room(void) {
-    uint64_t at = 0;
-    k_lock_host(&rooms_lock);
-    for (int i = 0; i < (int)LEN(rooms) && !at; i++) if (rooms[i].held) at = rooms[i].at, rooms[i].held = false;
-    k_unlock_host(&rooms_lock);
-    return at;
+static uint64_t arena_take(uint64_t len, uint64_t align) {
+    uint64_t a = 0;
+    k_lock_host(&ar_l);
+    for (int i = 0; i < ar.n && !a; i++) {
+        uint64_t x = (ar.f[i].at + align - 1) & ~(align - 1);
+        if (x < ar.f[i].at || x + len > ar.f[i].end) continue;
+        k_span s = ar.f[i];
+        a = x;
+        if (x > s.at && x + len < s.end) {
+            if (ar.n == ar.cap) ar.f = realloc(ar.f, sizeof *ar.f * (size_t)(ar.cap *= 2));
+            memmove(&ar.f[i + 2], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n++;
+            ar.f[i] = (k_span){ s.at, x }, ar.f[i + 1] = (k_span){ x + len, s.end };
+        } else if (x > s.at) ar.f[i].end = x;
+        else if (x + len < s.end) ar.f[i].at = x + len;
+        else memmove(&ar.f[i], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n--;
+    }
+    if (a) ar.in_use += len, ar.peak = MAX(ar.peak, ar.in_use), ar.taken++; else if (ar.lo) ar.refused++;
+    k_unlock_host(&ar_l);
+    return a;
 }
-/* Before something else finds no place, it gets one of them for good. */
-static bool room_given_up(void) {
-    uint64_t at = 0;
-    k_lock_host(&rooms_lock);
-    for (int i = (int)LEN(rooms); i-- && !at;) if (rooms[i].held) at = rooms[i].at, rooms[i].held = false, rooms[i].at = 0;
-    k_unlock_host(&rooms_lock);
+/* [a, b), inside the arena, given back: held without rights again (over what was there, in one step: nobody else gets it in between) */
+static void arena_back(uint64_t a, uint64_t b) {
+    if (mmap((void *)a, b - a, PROT_NONE, ANON, -1, 0) == MAP_FAILED) { munmap((void *)a, b - a); return; }
+    k_lock_host(&ar_l);
+    int i = 0;
+    while (i < ar.n && ar.f[i].end < a) i++;
+    if (i < ar.n && ar.f[i].end == a) {
+        ar.f[i].end = b;
+        if (i + 1 < ar.n && ar.f[i + 1].at == b) ar.f[i].end = ar.f[i + 1].end, memmove(&ar.f[i + 1], &ar.f[i + 2], sizeof *ar.f * (size_t)(ar.n - i - 2)), ar.n--;
+    } else if (i < ar.n && ar.f[i].at == b) ar.f[i].at = a;
+    else if (i < ar.n && ar.f[i].at < b) { }                    /* given back twice: it is free already */
+    else {
+        if (ar.n == ar.cap) ar.f = realloc(ar.f, sizeof *ar.f * (size_t)(ar.cap *= 2));
+        memmove(&ar.f[i + 1], &ar.f[i], sizeof *ar.f * (size_t)(ar.n - i)), ar.n++;
+        ar.f[i] = (k_span){ a, b };
+    }
+    ar.in_use = ar.in_use > b - a ? ar.in_use - (b - a) : 0, ar.back++;
+    k_unlock_host(&ar_l);
+}
+/* What goes of [a, b): back into the arena where it lies there, unmapped elsewhere. */
+static void release(uint64_t a, uint64_t b) {
+    uint64_t x = MAX(a, ar.lo), y = MIN(b, ar.hi);
+    if (!ar.lo || x >= y) { munmap((void *)a, b - a); return; }
+    if (a < x) munmap((void *)a, x - a);
+    arena_back(x, y);
+    if (y < b) munmap((void *)y, b - y);
+}
+/* Before something else finds no place: the top of the arena's free parts, a GB or more, for everybody. */
+static bool arena_give_up(uint64_t len) {
+    uint64_t n = (len + SLICE - 1) & ~(SLICE - 1), at = 0;
+    k_lock_host(&ar_l);
+    for (int i = ar.n; i-- && !at;) {
+        if (ar.f[i].end - ar.f[i].at < n) continue;
+        at = ar.f[i].end - n, ar.f[i].end = at;
+        if (ar.f[i].end == ar.f[i].at) memmove(&ar.f[i], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n--;
+        if (at + n == ar.hi) ar.hi = at;                          /* no longer the arena's at all */
+    }
+    if (at) ar.given_up += n;
+    k_unlock_host(&ar_l);
     if (!at) return false;
-    k_say("the room at %#llx is given up", (unsigned long long)at);
-    munmap((void *)at, ROOM);
+    k_say("%llu MB of the place for great reservations given up at %#llx (%llu MB given up in all)", (unsigned long long)n >> 20, (unsigned long long)at, (unsigned long long)ar.given_up >> 20);
+    munmap((void *)at, n);
     return true;
+}
+void harbor_great_places(char *text, size_t room) {
+    k_lock_host(&ar_l);
+    uint64_t fr = 0, longest = 0;
+    for (int i = 0; i < ar.n; i++) fr += ar.f[i].end - ar.f[i].at, longest = MAX(longest, ar.f[i].end - ar.f[i].at);
+    snprintf(text, room, "great reservations: %llu MB in use (%llu MB at most), %llu MB free (%llu MB in one piece), %llu given, %llu refused, %llu MB given up",
+             (unsigned long long)ar.in_use >> 20, (unsigned long long)ar.peak >> 20, (unsigned long long)fr >> 20, (unsigned long long)longest >> 20,
+             (unsigned long long)ar.taken, (unsigned long long)ar.refused, (unsigned long long)ar.given_up >> 20);
+    k_unlock_host(&ar_l);
+}
+
+/* k_port_reserve anywhere; Linux tests (HARBOR_TEST_NO_BIG_PLACE=1): as on the phone after a while, no piece of 256 MB or more outside */
+static void *port_reserve_any(uint64_t len) {
+#ifdef __linux__
+    static int small = -1; if (small < 0) small = getenv("HARBOR_TEST_NO_BIG_PLACE") != NULL;
+    if (small && len >= BIG) return NULL;
+#endif
+    return k_port_reserve(0, len);
 }
 
 k_memory *k_memory_new(void) {
@@ -184,7 +269,6 @@ void k_memory_put(k_memory *m) {
     if (atomic_fetch_sub(&m->refs, 1) != 1) return;
     for (int i = 0; i < m->n; i++) { gone(&m->r[i], m->r[i].at, m->r[i].at + m->r[i].len); drop(&m->r[i]); }
     free(m->r), free(m);
-    k_rooms_keep();
 }
 
 /* ---- places of code that stay ----
@@ -279,7 +363,7 @@ static void gone(const k_region *r, uint64_t a, uint64_t b) {
         a = hold(a, b);
         if (a >= b) return;
     }
-    munmap((void *)a, b - a);
+    release(a, b);
 }
 /* A place for g's code from off, len long, kept from a program before that had the same part of it: where it starts (0: none). The
  * addresses behind the code that it needs are held already, or free. */
@@ -567,9 +651,9 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             if (g) base = take_kept(g, o, len);
             kept_place = base != 0;
         }
+        if (!base && anon && !shared && !(p & 4) && len >= BIG) base = arena_take(len, !(len & (len - 1)) ? len : PAGE);
         if (!base && at && at % PAGE == 0) base = (uint64_t)k_port_reserve(at, len);
-        if (!base && len == ROOM) base = room();
-        while (!base && !(base = (uint64_t)k_port_reserve(0, len)) && room_given_up()) { }
+        while (!base && !(base = (uint64_t)port_reserve_any(len)) && arena_give_up(len)) { }
         if (!base) { k_say("%s[%d]: no place for %llu MB", PROC->comm, PROC->pid, (unsigned long long)len >> 20); k_port_addresses(); return -L_ENOMEM; }
     }
     if (len >= 1ull << 30) k_say("%s[%d]: %llu MB of addresses at %#llx, asked for at %#llx", PROC->comm, PROC->pid, (unsigned long long)len >> 20, (unsigned long long)base, (unsigned long long)at);
@@ -906,10 +990,21 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
         if (((m->r[i].at | m->r[i].len) & (PAGE - 1)) && atomic_fetch_add(&odd_saves, 1) < 12)      /* a part of a host page: the iPhone's copy takes the whole page */
             k_say("%s[%d]: saves %#llx+%#llx %s (not whole pages of the host)", owner->comm, owner->pid, (unsigned long long)m->r[i].at, (unsigned long long)m->r[i].len, m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-");
         copying c = { m->r[i].at, m->r[i].len, NULL };
-        if (!k_try(copy_out, &c)) k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
-        else {
+        if (!k_try(copy_out, &c)) { k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : ""); c.copy = NULL; }
+        {
             s->copy[i] = c.copy;
-            if (!c.copy) k_say("%s[%d]: no copy of %#llx+%#llx %s: it is not put aside", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "");
+            /* No copy: the one that goes on would write over what this one has there, and this one would go on later with that (build 19 on
+             * the iPhone: SceneBoard's stacks and jemalloc heaps "not put aside", then the whole app ended on a jump to 0). So nothing is
+             * put aside at all: the fork fails (ENOMEM), or the exchange does not happen. */
+            if (!c.copy) {
+                k_say("%s[%d]: no copy of %#llx+%#llx %s: it cannot be put aside, so %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "",
+                      "the copy is not made");
+                for (int k = 0; k < i; k++) if (s->copy[k]) munmap(s->copy[k], s->r[k].len);
+                for (int k = 0; k <= i; k++) drop(&s->r[k]);          /* only those made so far (part() above) */
+                free(s->r), free(s->copy), free(s);
+                unlock(&m->l);
+                return NULL;
+            }
             /* the copies lie wherever the host puts them (high up, like the address build 9's end named): which one was what */
             if (c.copy) k_journal("saved", (uint64_t)c.copy, c.len, (int)(m->r[i].prot & 3), "copy of %#llx for %s[%d] %s off %#llx", (unsigned long long)c.at, owner->comm, owner->pid,
                                   m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-", (unsigned long long)m->r[i].off);

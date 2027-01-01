@@ -427,6 +427,17 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
         else if (!said.empty()) say([NSString stringWithFormat:@"harbor: %s, in %.1f s", said.c_str(), CFAbsoluteTimeGetCurrent() - t]);
         n = count(data_pack);
     }
+    /* relative lookup tables that converters before 3 left naming the old place of data (build 19 on the iPhone: render_service's skia
+     * jumped to 0xf9400008910003fd each time SceneBoard drew, harbor_settle's sh crashed at its start): set right in the packs, before they
+     * are loaded, from the list made from the same firmware; the packs changed are checked page by page and signed again below */
+    {
+        std::string said, w; CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        NSString *list = [[droidmony_bundle_path() stringByAppendingPathComponent:@"install"] stringByAppendingPathComponent:@"table-fixes.txt"];
+        bool ok = false;
+        try { ok = hmos_fix_tables(droidmony_system_folder().fileSystemRepresentation, list.fileSystemRepresentation, false, said, w); } catch (const std::exception &e) { w = e.what(); }
+        if (!ok) say([NSString stringWithFormat:@"harbor: the tables in the programs could not be set right: %s", w.c_str()]);
+        else if (!said.empty()) say([NSString stringWithFormat:@"harbor: %s, in %.1f s", said.c_str(), CFAbsoluteTimeGetCurrent() - t]);
+    }
     /* a tree laid out by build 8 or older still has resource_schedule_service.cfg's bare hdf_devhost services (pin_auth_host ended with 253) */
     if (int k = layout::drop_bare_devhosts([droidmony_system_folder() stringByAppendingPathComponent:@"files/system/etc/init/resource_schedule_service.cfg"].UTF8String))
         say([NSString stringWithFormat:@"harbor: resource_schedule_service.cfg: %d bare hdf_devhost services taken out (pin_auth_host)", k]);
@@ -524,11 +535,18 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
                 *why = [NSString stringWithFormat:@"pack%d's signature does not match its contents, also after signing it again (iOS would end Harbor the moment HarmonyOS reads such a page). Try \"Force Sign\" in LiveContainer.", bad[0]];
                 return nil;
             }
-            NSMutableArray *again = [NSMutableArray new]; for (int i : bad) { [again addObject:app_pack(i)]; join[i] = !separate[i]; }
             say([NSString stringWithFormat:@"harbor: %zu programs differ from their signatures: signing them again", bad.size()]);
-            NSString *problem = sign_files(again, say);
-            if (problem) { *why = [NSString stringWithFormat:@"HarmonyOS' programs could not be signed again: %@", problem]; return nil; }
-            for (int i : bad) bundle_files_save(i);
+            /* one at a time, and the one beside the data made a name of the new one at once: a pack signed again is a new file, and while the
+             * one beside the data still names the old one both take room (build 20's tables: up to all 18 packs, ~240 MB each, on a phone
+             * with 2.3 GB free). So at most one pack's room more is needed at any time. */
+            for (int i : bad) {
+                join[i] = !separate[i];
+                bool linked = same_file(app_pack(i), data_pack(i));
+                NSString *problem = sign_files(@[app_pack(i)], say);
+                if (problem) { *why = [NSString stringWithFormat:@"HarmonyOS' programs could not be signed again: %@", problem]; return nil; }
+                bundle_files_save(i);
+                if (linked && join[i] && !relink(i)) say([NSString stringWithFormat:@"harbor: pack%d: the one beside the data stays a file of its own for now (%s)", i, strerror(errno)]);
+            }
             todo = bad;
         }
     }

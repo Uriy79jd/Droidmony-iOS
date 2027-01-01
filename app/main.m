@@ -181,7 +181,10 @@ static void journals_ready(void) {
     [NSFileManager.defaultManager removeItemAtPath:images error:nil];
     setenv("HARBOR_JOURNAL", j.fileSystemRepresentation, 1), setenv("HARBOR_IMAGES", images.fileSystemRepresentation, 1);
     NSMutableArray *earlier = [NSMutableArray new];
-    for (int k = 1; k < 3; k++) [earlier addObject:in_folder([NSString stringWithFormat:@"journal-%ld.bin", (long)((slot + 3 - k) % 3)])];
+    for (int k = 1; k < 3; k++) {
+        NSString *e = in_folder([NSString stringWithFormat:@"journal-%ld.bin", (long)((slot + 3 - k) % 3)]);
+        [earlier addObject:e], [earlier addObject:[e stringByAppendingString:@".code"]];       /* kernel/journal.c: where code went, kept longer */
+    }
     metrics_journals(earlier);
 }
 static const char *const run_states[] = { "it had not started OpenHarmony", "it was running", "it was in the background", "it had ended as it should" };
@@ -253,7 +256,8 @@ static void note(void) {
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
-    static char places[300], storage[700]; harbor_code_places(places, sizeof places), harbor_storage(storage, sizeof storage);
+    static char places[600], storage[700]; harbor_code_places(places, 300), harbor_storage(storage, sizeof storage);
+    { size_t k = strlen(places); places[k++] = ';', places[k++] = ' '; harbor_great_places(places + k, sizeof places - k); }
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n)) memset(&v, 0, sizeof v);
     static char next[NOTES], who[sizeof busy + 1];
@@ -273,7 +277,9 @@ static NSString *device(void) {
     NSString *number = [NSDictionary dictionaryWithContentsOfFile:[droidmony_bundle_path() stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleVersion"] ?: @"?";
     return [NSString stringWithFormat:@"Harbor for iPhone build %@ (%s), %s, iOS %@, %.1f GB memory, %.1f GB storage free; %@", number, BUILD, u.machine, UIDevice.currentDevice.systemVersion, NSProcessInfo.processInfo.physicalMemory / 1073741824.0, room.doubleValue / 1e9, droidmony_host()];
 }
-/* What the log says about the start: services init started, the last one, milestones (bootevent.*, 19 on a Pura), and services that ended badly. */
+/* What the log says about the start: services init started, the last one, milestones (bootevent.*), and services that ended badly. Build 19
+ * said "24 of 19": there are more than 19 on this firmware (the window manager's, the launcher's, the lock screen's come after the 19 init
+ * waits for), so only how many different ones were set, and whether the last of all (bootevent.boot.completed) was. */
 static NSString *boot_progress(NSArray<NSString *> *lines) {
     NSMutableOrderedSet *events = [NSMutableOrderedSet new]; NSMutableArray *crashed = [NSMutableArray new]; NSMutableOrderedSet *setup = [NSMutableOrderedSet new];
     NSString *last = nil; int started = 0;
@@ -292,8 +298,8 @@ static NSString *boot_progress(NSArray<NSString *> *lines) {
     if (crashed.count > 200) [crashed removeObjectsInRange:NSMakeRange(100, crashed.count - 200)];
     NSMutableArray *way = [setup.array mutableCopy];
     if (way.count > 40) [way removeObjectsInRange:NSMakeRange(20, way.count - 40)];
-    return [NSString stringWithFormat:@"Boot progress: %d service starts seen, the last: %@; %lu of 19 milestones set (bootevent.*): %@\n\nOn the way to the setup screen (SceneBoard, startup guide)\n%@\n\nCrashed services (signal, status)\n%@\n",
-            started, last ?: @"none yet", (unsigned long)events.count, [events.array componentsJoinedByString:@", "], way.count ? [way componentsJoinedByString:@"\n"] : @"not started",
+    return [NSString stringWithFormat:@"Boot progress: %d service starts seen, the last: %@; %lu different milestones set (bootevent.*; boot.completed %@): %@\n\nOn the way to the setup screen (SceneBoard, startup guide)\n%@\n\nCrashed services (signal, status)\n%@\n",
+            started, last ?: @"none yet", (unsigned long)events.count, [events containsObject:@"bootevent.boot.completed"] ? @"set" : @"not yet", [events.array componentsJoinedByString:@", "], way.count ? [way componentsJoinedByString:@"\n"] : @"not started",
             crashed.count ? [crashed componentsJoinedByString:@"\n"] : @"none seen"];
 }
 /* The graphics: what the build carries, and what the graphics driver said. */

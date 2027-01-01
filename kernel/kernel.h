@@ -208,7 +208,7 @@ typedef struct k_inside {                   /* a library inside an app package *
 extern const k_ops k_program_ops, k_shm_ops, k_host_ops;
 k_memory *k_memory_new(void);
 void k_memory_put(k_memory *m);
-void k_rooms_keep(void);                    /* sets the web engine's addresses aside */
+void k_rooms_keep(void);                    /* sets the place for great reservations aside (mem.c) */
 int64_t k_mmap(uint64_t at, uint64_t len, uint64_t prot, uint64_t flags, k_file *f, uint64_t off);
 int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len);
 int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t prot);

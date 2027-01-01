@@ -21,7 +21,8 @@ inline uint64_t up(uint64_t x, uint64_t a = PAGE) { return (x + a - 1) & ~(a - 1
 bool is_program(const uint8_t *head, size_t n);
 
 // What pack.convert gives for one file: a program (code, start, span, entry), or why not (not a program: why empty, program false).
-struct Made { bool program = false; std::string why; bytes code, start; uint64_t span = 0, entry = 0; };
+struct Made { bool program = false; std::string why; bytes code, start; uint64_t span = 0, entry = 0;
+              int64_t shift = 0; std::vector<uint64_t> tables; std::vector<int32_t> table_old; };   // how far the data moved; entries of relative lookup tables given `shift` (image.cc tables())
 Made convert(const bytes &raw, const std::string &path, const Target &t);
 
 // pack.dylib: the front page of a pack and what follows its code

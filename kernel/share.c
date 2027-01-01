@@ -52,6 +52,7 @@ static bool take_out(k_memory *m, k_process *p) {
         struct timespec s = { 0, 20000 }; nanosleep(&s, NULL);
     }
     p->away = k_save_memory(m, p);
+    if (!p->away) { k_thaw(p); return false; }          /* nothing could be put aside: it stays in */
     atomic_fetch_add(&p->swaps_out, 1);
     m->live = NULL;
     return true;

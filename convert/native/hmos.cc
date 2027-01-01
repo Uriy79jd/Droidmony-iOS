@@ -30,6 +30,7 @@ static bool starts(const std::string &s, const std::string &p) { return s.compar
 static bool ends(const std::string &s, const std::string &e) { return s.size() >= e.size() && !s.compare(s.size() - e.size(), e.size(), e); }
 static std::vector<std::string> split(const std::string &s, char c) { std::vector<std::string> v; size_t a = 0; for (;;) { size_t b = s.find(c, a); v.push_back(s.substr(a, b - a)); if (b == std::string::npos) return v; a = b + 1; } }
 
+bool write_file(const std::string &p, const std::string &s);
 static bool read_file(const std::string &p, bytes &out, size_t most = SIZE_MAX) {
     int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
     struct stat s; if (fstat(fd, &s)) { close(fd); return false; }
@@ -192,6 +193,8 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     // How much is held at once is bounded by bytes, not by count: a program costs about three times its size while it is converted
     // (read, made, the copy that is changed) and its result waits until it is written in order. One larger than the budget goes alone.
     size_t window = std::max(8, o.jobs * 4);
+    const char *fix_list = getenv("DROIDMONY_TABLE_FIXES");      // tools only (table-fixes.txt for the app): where to write them
+    std::mutex fix_lock; std::string fix_apple, fix_linux;
     std::vector<uint64_t> weight(total); uint64_t held = 0;
     for (size_t i = 0; i < total; i++) weight[i] = programs[i].size * 3 + 65536;
     auto worker = [&]() {
@@ -209,6 +212,18 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
             if (m.why.empty()) {
                 try { m = convert(raw, programs[i].full, target); }      // a library of a package goes by a name that is no path, as in Python (a temporary copy)
                 catch (std::exception &e) { m = Made(); m.why = e.what(); }
+            }
+            if (fix_list && m.program && !m.tables.empty()) {         // tools: the entries for hmos_fix_tables, for both kinds of packs
+                Made other;
+                try { other = convert(raw, programs[i].full, o.linux_target ? APPLE : LINUX); } catch (std::exception &) { }
+                std::string a, l;
+                for (size_t k = 0; k < m.tables.size(); k++) {
+                    uint64_t e = m.tables[k]; int32_t was = m.table_old[k];
+                    char t[256];
+                    snprintf(t, sizeof t, "T %s %llx %d %d\n", programs[i].name.c_str(), (unsigned long long)e, was, (int32_t)(was + m.shift)); (o.linux_target ? l : a) += t;
+                    if (other.program) { snprintf(t, sizeof t, "T %s %llx %d %d\n", programs[i].name.c_str(), (unsigned long long)e, was, (int32_t)(was + other.shift)); (o.linux_target ? a : l) += t; }
+                }
+                std::lock_guard<std::mutex> g(fix_lock); fix_apple += a; fix_linux += l;
             }
             bytes().swap(raw);
             { std::lock_guard<std::mutex> g(lock); results[i] = std::move(m); ready[i] = 1; }
@@ -257,6 +272,11 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     }
     { std::lock_guard<std::mutex> g(lock); stop = true; } cv.notify_all();
     for (auto &t : threads) t.join();
+    if (fix_list) {                 // sorted, so that the same firmware always gives the same list
+        for (auto *p : { &fix_apple, &fix_linux }) { auto v = split(*p, '\n'); std::sort(v.begin(), v.end()); p->clear(); for (auto &l : v) if (!l.empty()) *p += l + "\n"; }
+        write_file(std::string(fix_list) + ".apple", "# relative lookup tables, converter " + std::to_string(HMOS_CONVERTER) + ", packs for iOS\n" + fix_apple);
+        write_file(std::string(fix_list) + ".linux", "# relative lookup tables, converter " + std::to_string(HMOS_CONVERTER) + ", packs for Linux\n" + fix_linux);
+    }
     if (failed) { close(data); finish(); return false; }
     if (!finish()) { why = "cannot write the last pack"; return false; }
     close(data);
@@ -295,7 +315,7 @@ bool hmos_pack(const HmosOptions &o, std::string &report, std::string &why) {
     return true;
 }
 
-static bool write_file(const std::string &p, const std::string &s) {
+bool write_file(const std::string &p, const std::string &s) {
     std::string tmp = p + ".new";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) return false;
     bool ok = write_all(fd, s.data(), s.size()) && !fsync(fd);
@@ -409,6 +429,63 @@ bool hmos_repack_skipped(const std::string &out, bool linux_target, bool force, 
     return true;
 }
 
+// Relative lookup tables the converters before 3 left naming the old place of data (image.cc tables()): their entries set right in the
+// packs where they are, from a list made on a computer from the same firmware (hmos_pack with DROIDMONY_TABLE_FIXES: "T NAME OFFSET OLD NEW" lines, the
+// first "# ID"). Each entry is changed only where it still holds OLD; a program where any entry holds neither OLD nor NEW is left alone.
+// Once for each list (OUT/tables-fixed holds its ID). The packs changed are signed again by the app (their pages no longer match).
+bool hmos_fix_tables(const std::string &out, const std::string &list, bool linux_target, std::string &said, std::string &why) {
+    said.clear();
+    bytes b;
+    if (!read_file(list, b)) return true;
+    std::vector<std::string> lines = split(std::string(b.begin(), b.end()), '\n');
+    if (lines.empty() || !starts(lines[0], "# ")) { why = "the list of tables has no name"; return false; }
+    const std::string id = lines[0] + "\n";
+    if (read_file(out + "/tables-fixed", b) && std::string(b.begin(), b.end()) == id) return true;
+    struct Fix { uint64_t off; int32_t was, now; };
+    std::map<std::string, std::vector<Fix>> fixes;
+    for (auto &l : lines) if (starts(l, "T ")) {
+        auto w = split(l, ' ');
+        if (w.size() != 5) continue;
+        fixes[w[1]].push_back({ strtoull(w[2].c_str(), nullptr, 16), (int32_t)strtol(w[3].c_str(), nullptr, 10), (int32_t)strtol(w[4].c_str(), nullptr, 10) });
+    }
+    if (!read_file(out + "/index", b)) { why = "no index"; return false; }
+    std::map<std::string, std::vector<std::string>> where;
+    for (auto &l : split(std::string(b.begin(), b.end()), '\n')) if (starts(l, "P ")) {
+        auto w = split(l, ' ');
+        if (w.size() >= 5 && fixes.count(w[1])) where[w[1]] = w;
+    }
+    auto pack_name = [&](int k) { return out + "/pack" + std::to_string(k) + (linux_target ? ".bin" : ".dylib"); };
+    const uint64_t front = linux_target ? 0 : PAGE;            // a pack for iOS begins with its Mach-O page
+    int programs = 0, entries = 0, already = 0, absent = 0; std::vector<std::string> other; std::set<int> packs;
+    for (auto &f : fixes) {
+        auto it = where.find(f.first);
+        if (it == where.end()) { absent++; continue; }       // a plain file, or not on this phone
+        int pack = atoi(it->second[2].c_str()); uint64_t at = strtoull(it->second[3].c_str(), nullptr, 10), size = strtoull(it->second[4].c_str(), nullptr, 10);
+        int fd = open(pack_name(pack).c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) { other.push_back(f.first + ": no pack" + std::to_string(pack)); continue; }
+        std::vector<int32_t> now(f.second.size()); bool fine = true, all_new = true;
+        for (size_t k = 0; k < f.second.size() && fine; k++) {
+            const Fix &x = f.second[k];
+            fine = x.off + 4 <= size && pread(fd, &now[k], 4, (off_t)(front + at + x.off)) == 4 && (now[k] == x.was || now[k] == x.now);
+            all_new = all_new && now[k] == x.now;
+        }
+        if (!fine) { other.push_back(f.first + ": not as the list says"); close(fd); continue; }
+        if (all_new) { already++; close(fd); continue; }
+        int n = 0;
+        for (size_t k = 0; k < f.second.size(); k++) if (now[k] == f.second[k].was) {
+            if (pwrite(fd, &f.second[k].now, 4, (off_t)(front + at + f.second[k].off)) != 4) { why = "cannot write pack" + std::to_string(pack); close(fd); return false; }
+            n++;
+        }
+        fsync(fd); close(fd);
+        programs++, entries += n, packs.insert(pack);
+    }
+    if (!write_file(out + "/tables-fixed", id)) { why = "cannot write tables-fixed"; return false; }
+    said = "relative lookup tables set right in " + std::to_string(programs) + " programs (" + std::to_string(entries) + " entries, " + std::to_string(packs.size()) + " packs), " +
+           std::to_string(already) + " right already, " + std::to_string(absent) + " not packed here";
+    for (auto &o : other) said += "; left alone: " + o;
+    return true;
+}
+
 #ifdef HMOS_MAIN
 int main(int argc, char **argv) {
     HmosOptions o; std::vector<std::string> args;
@@ -417,13 +494,19 @@ int main(int argc, char **argv) {
         if (a == "--linux") o.linux_target = true; else if (a == "--move") o.move = true;
         else if (a == "--jobs" && i + 1 < argc) o.jobs = atoi(argv[++i]); else args.push_back(a);
     }
-    if (args.size() != 2) { fprintf(stderr, "hmos [--linux] [--move] [--jobs N] STOCK OUT\n"); return 2; }
+    if (args.size() != 2 && !(args.size() == 3 && args[0] == "--fix-tables")) { fprintf(stderr, "hmos [--linux] [--move] [--jobs N] STOCK OUT\n"); return 2; }
     o.source = args[0], o.out = args[1];
     std::string here = argv[0]; here = here.substr(0, here.rfind('/') + 1);
     const char *para = getenv("DROIDMONY_PARA"); o.droidmony_para = para ? para : here + "../../firmware/droidmony.para";
     if (const char *s = getenv("DROIDMONY_TEST_SKIP")) o.test_skip = split(s, ',');
     if (const char *s = getenv("DROIDMONY_TEST_APPS")) { for (auto &a : split(s, ',')) if (!a.empty()) o.test_apps.push_back(a); }
     if (const char *s = getenv("DROIDMONY_TEST_REFUSE")) { for (auto &a : split(s, ',')) if (!a.empty()) o.test_refuse.push_back(a); }
+    if (args.size() == 3 && args[0] == "--fix-tables") {      // hmos [--linux] --fix-tables LIST OUT: what the app does at a start
+        std::string said, why;
+        if (!hmos_fix_tables(args[2], args[1], o.linux_target, said, why)) { fprintf(stderr, "hmos: %s\n", why.c_str()); return 1; }
+        printf("%s\n", said.empty() ? "tables: nothing to do" : said.c_str());
+        return 0;
+    }
     if (args.size() == 2 && args[0] == "--repack") {           // hmos [--linux] --repack OUT: what hmos_repack_skipped does at a start
         std::string said, why;
         if (!hmos_repack_skipped(args[1], o.linux_target, false, said, why)) { fprintf(stderr, "hmos: %s\n", why.c_str()); return 1; }

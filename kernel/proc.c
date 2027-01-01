@@ -542,6 +542,7 @@ int64_t k_clone(k_thread *t) {
             uint64_t from = k_now();
             saved = k_save_memory(p->mem, p);
             p->mem->cost = k_now() - from;
+            if (!saved) { atomic_fetch_sub(&p->mem->refs, 1); k_thaw(p); free(n); return -L_ENOMEM; }   /* nothing could be put aside (mem.c) */
         } else if (!(flags & 0x4000)) { n->alt_size = 0; }
     }
     lock(&k_tasks);

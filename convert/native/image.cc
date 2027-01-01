@@ -92,6 +92,7 @@ struct Image {
     std::vector<Word> added;
     uint64_t added_at;
     std::map<uint64_t, Word> patches;
+    std::set<uint64_t> rel_entries;             // 4-byte entries of relative lookup tables in the constants that name data (see tables())
     int64_t shift = 0;
     uint64_t table_at, sections_at, code_size;
     bytes code_bytes, data_bytes; uint64_t span, entry;
@@ -190,6 +191,11 @@ struct Image {
         shift = (int64_t)(code_size + lead) - (int64_t)d0;
         mem = old;
         for (auto &p : patches) mem.p32(p.first, value(p.second));
+        for (uint64_t a : rel_entries) {
+            int64_t x = (int64_t)(int32_t)old.u32(a) + shift;
+            need(x >= INT32_MIN && x <= INT32_MAX, "OverflowError");
+            mem.p32(a, (uint32_t)(int32_t)x);
+        }
         bytes add_b(4 * added.size());
         for (size_t i = 0; i < added.size(); i++) { uint32_t v = value(added[i]); memcpy(&add_b[4 * i], &v, 4); }
         exceptions();
@@ -238,6 +244,7 @@ struct Image {
             if (n) memcpy(w.data(), &old.b[lo], 4 * n);
             auto pc = [&](size_t i) { return (int64_t)lo + 4 * (int64_t)i; };
             auto imm = [&](uint32_t x) { int64_t v = (x >> 29 & 3) | ((int64_t)(x >> 5 & 0x7FFFF) << 2); if (v >> 20 & 1) v -= 1 << 21; return v; };
+            if (d1 > d0) tables(lo, w);
             if (d1 > d0) {
                 for (size_t i = 0; i < n; i++) {
                     if ((w[i] & 0x9F000000) != 0x90000000) continue;
@@ -291,6 +298,71 @@ struct Image {
                 add({ plain(B(s + 4 * (int64_t)words.size(), at + 4)) });
                 patches[at] = plain(B(at, s));
             }
+        }
+    }
+
+    /* Relative lookup tables (LLVM's RelLookupTableConverter, on for position-independent code since LLVM 13): a table of 4-byte offsets in
+     * the constants, each from the table's start to an object, read as `adrp/adr xT, table; ...; ldrsw xO, [xT, xI, lsl #2]; add/ldr ...
+     * [xT, xO]`. No relocation names them, so when the object is data, which moves by `shift`, the offset still named the old place: inside
+     * the code behind. Build 19 on the iPhone: render_service's GrPorterDuffXPFactory::Get (libskia_canvaskit) gave a "factory" in the code,
+     * whose virtual call went to 0xf9400008910003fd (two instructions read as a pointer), each time SceneBoard drew; harbor_settle's sh
+     * (sh+0x30784) read a string pointer the same way. Such tables are found by following which register holds which constant address
+     * (adrp, add, adr) up to an ldrsw with a scaled index; how many entries: from the `cmp xI, #n; b.hs/b.hi` before it, else as long as
+     * they name data. Entries that name data get `shift` added; a table is taken only when every entry names a place inside the image. */
+    static int64_t simm(uint32_t x) { int64_t v = (x >> 29 & 3) | ((int64_t)(x >> 5 & 0x7FFFF) << 2); if (v >> 20 & 1) v -= 1 << 21; return v; }
+    bool in_text(uint64_t a) const { for (auto &r : text) if (a >= r.first && a < r.second) return true; return false; }
+    void table_at_(uint64_t tb, const std::vector<uint32_t> &w, size_t i, uint32_t m) {
+        if (in_data_u(tb) || in_text(tb) || tb >= old.b.size()) return;
+        int64_t n = -1;
+        for (size_t j = i; j-- > 0 && i - j <= 16;) {
+            uint32_t c = w[j];
+            if ((c & 0x7F80001F) != 0x7100001F || (c >> 5 & 31) != m) continue;
+            int64_t k = (c >> 10 & 4095) << ((c >> 22 & 1) ? 12 : 0);
+            for (size_t q = j + 1; q < i; q++) if ((w[q] & 0xFF000010) == 0x54000000) {
+                uint32_t cond = w[q] & 15;
+                if (cond == 2 || cond == 3) n = k; else if (cond == 8 || cond == 9) n = k + 1;
+                break;
+            }
+            break;
+        }
+        auto entry = [&](int64_t k, int64_t &to) { uint64_t a = tb + 4 * (uint64_t)k; if (a + 4 > old.b.size() || in_data_u(a) || in_text(a)) return false; to = (int64_t)tb + (int32_t)old.u32(a); return true; };
+        auto data = [&](int64_t t) { return d1 > d0 && t >= (int64_t)d0 && t <= (int64_t)d1; };
+        std::vector<uint64_t> take;
+        if (n > 0 && n <= 65536) {
+            for (int64_t k = 0; k < n; k++) {
+                int64_t to;
+                if (!entry(k, to) || to < 0 || to > (int64_t)std::max(d1, code_end)) return;
+                if (data(to)) take.push_back(tb + 4 * (uint64_t)k);
+            }
+        } else if (n < 0) {
+            for (int64_t k = 0, to; k < 4096 && entry(k, to) && data(to); k++) take.push_back(tb + 4 * (uint64_t)k);
+            if (take.size() < 2) return;
+        }
+        for (uint64_t a : take) rel_entries.insert(a);
+    }
+    void tables(uint64_t lo, const std::vector<uint32_t> &w) {
+        uint64_t val[32]; bool ok[32] = { false };
+        auto none = [&](uint32_t r) { if (r < 32) ok[r] = false; };
+        for (size_t i = 0; i < w.size(); i++) {
+            uint32_t x = w[i], d = x & 31, nn = x >> 5 & 31; uint64_t pc = lo + 4 * i;
+            if ((x & 0x9F000000) == 0x90000000) { val[d] = (uint64_t)(((int64_t)(pc >> 12) + simm(x)) << 12); ok[d] = d != 31; continue; }
+            if ((x & 0x9F000000) == 0x10000000) { val[d] = (uint64_t)((int64_t)pc + simm(x)); ok[d] = d != 31; continue; }
+            if ((x & 0xFFC00000) == 0x91000000) { bool k = ok[nn] && nn != 31 && d != 31; if (k) val[d] = val[nn] + (x >> 10 & 4095); ok[d] = k; continue; }
+            if ((x & 0xFFE01C00) == 0xB8A01800 && ((x >> 13 & 7) == 2 || (x >> 13 & 7) == 3 || (x >> 13 & 7) == 6 || (x >> 13 & 7) == 7)) {
+                if (ok[nn] && nn != 31) table_at_(val[nn], w, i, x >> 16 & 31);
+                none(d); continue;
+            }
+            if ((x & 0xFC000000) == 0x94000000 || (x & 0xFFFFFC1F) == 0xD63F0000) { for (int r = 0; r <= 18; r++) ok[r] = false; ok[30] = false; continue; }
+            if ((x & 0xFC000000) == 0x14000000 || (x & 0xFFFFFC1F) == 0xD61F0000 || (x & 0xFFFFFC1F) == 0xD65F0000) { for (int r = 0; r < 32; r++) ok[r] = false; continue; }
+            if ((x & 0x0A000000) == 0x08000000) {                  // loads and stores
+                bool v = x >> 26 & 1;
+                if ((x & 0x3A000000) == 0x28000000) { if ((x >> 22 & 1) && !v) none(d), none(x >> 10 & 31); if (x >> 23 & 1) none(nn); }
+                else if ((x & 0x3A000000) == 0x38000000) { if (!(x >> 24 & 1) && !(x >> 21 & 1) && (x >> 10 & 1)) none(nn); if (!v && (x >> 22 & 3)) none(d); }
+                else if ((x & 0x3B000000) == 0x18000000) { if (!v) none(d); }
+                else { none(d), none(x >> 10 & 31), none(x >> 16 & 31), none(nn); }
+                continue;
+            }
+            none(d);
         }
     }
 
@@ -742,6 +814,8 @@ Made convert(const bytes &raw0, const std::string &path, const Target &t) {
     try {
         Image im(*src, t);
         m.program = true; m.code = std::move(im.code_bytes); m.start = std::move(im.data_bytes); m.span = im.span; m.entry = im.entry;
+        m.shift = im.shift; m.tables.assign(im.rel_entries.begin(), im.rel_entries.end());
+        for (uint64_t a : m.tables) m.table_old.push_back((int32_t)im.old.u32(a));
     } catch (std::exception &e) { m.why = e.what(); }
     return m;
 }

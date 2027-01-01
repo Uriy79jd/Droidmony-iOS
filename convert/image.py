@@ -157,6 +157,7 @@ class Image:
         self.added = []                                     # instructions behind the code
         self.added_at = up(self.code_end, 16)
         self.patches = {}
+        self.rel_entries = set()                            # entries of relative lookup tables that name data (tables())
         self.convert()
 
     # ---- helpers ----
@@ -189,6 +190,10 @@ class Image:
         mem = self.mem = bytearray(self.old)
         for at, make in self.patches.items():
             struct.pack_into("<I", mem, at, make() if callable(make) else make)
+        for at in sorted(self.rel_entries):
+            x = struct.unpack_from("<i", self.old, at)[0] + self.shift
+            need(-2**31 <= x < 2**31, "OverflowError")
+            struct.pack_into("<i", mem, at, x)
         added = b"".join(struct.pack("<I", w() if callable(w) else w) for w in self.added)
         self.exceptions()
         self.symbols()
@@ -221,6 +226,8 @@ class Image:
             pc = lo + 4 * np.arange(len(w), dtype=np.int64)
             imm = ((w >> 29) & 3).astype(np.int64) | (((w >> 5) & 0x7FFFF).astype(np.int64) << 2)
             imm = np.where(imm >> 20 & 1, imm - (1 << 21), imm)
+            if self.d1 > self.d0:
+                self.tables(lo, [int(x) for x in w])
             if self.d1 > self.d0:
                 far = (pc >> 12) + imm
                 for i in np.nonzero(((w & 0x9F000000) == 0x90000000) & (far >= d0) & (far <= d1))[0]:
@@ -267,6 +274,111 @@ class Image:
                 self.add(*words)
                 self.add(b(s + 4 * len(words), at + 4))
                 self.patches[at] = b(at, s)
+
+    # Relative lookup tables (LLVM's RelLookupTableConverter): 4-byte offsets in the constants from the table to objects, read with
+    # ldrsw xO, [xT, xI, lsl #2]. No relocation names them; those that name data get shift added. As convert/native/image.cc tables().
+    @staticmethod
+    def _simm(x):
+        v = (x >> 29 & 3) | ((x >> 5 & 0x7FFFF) << 2)
+        return v - (1 << 21) if v >> 20 & 1 else v
+
+    def _in_text(self, a):
+        return any(lo <= a < hi for lo, hi in self.text)
+
+    def _table_at(self, tb, w, i, m):
+        if tb < 0 or tb >= len(self.old) or self.in_data(tb) or self._in_text(tb):
+            return
+        n = -1
+        for j in range(i - 1, max(-1, i - 17), -1):
+            c = w[j]
+            if (c & 0x7F80001F) != 0x7100001F or (c >> 5 & 31) != m:
+                continue
+            k = (c >> 10 & 4095) << (12 if c >> 22 & 1 else 0)
+            for q in range(j + 1, i):
+                if (w[q] & 0xFF000010) == 0x54000000:
+                    cond = w[q] & 15
+                    if cond in (2, 3):
+                        n = k
+                    elif cond in (8, 9):
+                        n = k + 1
+                    break
+            break
+        def entry(k):
+            a = tb + 4 * k
+            if a + 4 > len(self.old) or self.in_data(a) or self._in_text(a):
+                return None
+            return tb + struct.unpack_from("<i", self.old, a)[0]
+        data = lambda t: self.d1 > self.d0 and self.d0 <= t <= self.d1
+        take = []
+        if 0 < n <= 65536:
+            for k in range(n):
+                to = entry(k)
+                if to is None or to < 0 or to > max(self.d1, self.code_end):
+                    return
+                if data(to):
+                    take.append(tb + 4 * k)
+        elif n < 0:
+            k = 0
+            while k < 4096:
+                to = entry(k)
+                if to is None or not data(to):
+                    break
+                take.append(tb + 4 * k)
+                k += 1
+            if len(take) < 2:
+                return
+        self.rel_entries.update(take)
+
+    def tables(self, lo, w):
+        val, ok = [0] * 32, [False] * 32
+        def none(r):
+            ok[r] = False
+        for i, x in enumerate(w):
+            d, nn, pc = x & 31, x >> 5 & 31, lo + 4 * i
+            if (x & 0x9F000000) == 0x90000000:
+                val[d], ok[d] = ((pc >> 12) + self._simm(x)) << 12, d != 31
+                continue
+            if (x & 0x9F000000) == 0x10000000:
+                val[d], ok[d] = pc + self._simm(x), d != 31
+                continue
+            if (x & 0xFFC00000) == 0x91000000:
+                k = ok[nn] and nn != 31 and d != 31
+                if k:
+                    val[d] = (val[nn] + (x >> 10 & 4095)) & 0xFFFFFFFFFFFFFFFF
+                ok[d] = k
+                continue
+            if (x & 0xFFE01C00) == 0xB8A01800 and (x >> 13 & 7) in (2, 3, 6, 7):
+                if ok[nn] and nn != 31:
+                    self._table_at(val[nn], w, i, x >> 16 & 31)
+                none(d)
+                continue
+            if (x & 0xFC000000) == 0x94000000 or (x & 0xFFFFFC1F) == 0xD63F0000:
+                for r in range(19):
+                    ok[r] = False
+                ok[30] = False
+                continue
+            if (x & 0xFC000000) == 0x14000000 or (x & 0xFFFFFC1F) in (0xD61F0000, 0xD65F0000):
+                ok[:] = [False] * 32
+                continue
+            if (x & 0x0A000000) == 0x08000000:
+                v = x >> 26 & 1
+                if (x & 0x3A000000) == 0x28000000:
+                    if (x >> 22 & 1) and not v:
+                        none(d), none(x >> 10 & 31)
+                    if x >> 23 & 1:
+                        none(nn)
+                elif (x & 0x3A000000) == 0x38000000:
+                    if not (x >> 24 & 1) and not (x >> 21 & 1) and (x >> 10 & 1):
+                        none(nn)
+                    if not v and (x >> 22 & 3):
+                        none(d)
+                elif (x & 0x3B000000) == 0x18000000:
+                    if not v:
+                        none(d)
+                else:
+                    none(d), none(x >> 10 & 31), none(x >> 16 & 31), none(nn)
+                continue
+            none(d)
 
     def relocations(self):
         d, out = self.dyn, []

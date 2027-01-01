@@ -14,5 +14,6 @@ PYTHON="$py" bash "$here/chip/build.sh" "$out/tree"
 rm -f "$out/tree/links.txt"
 cp -R "$here/upstream/droidmony/overlay" "$out/overlay"
 cp "$here/firmware/droidmony.para" "$out/droidmony.para"
+cp "$here/firmware/table-fixes.txt" "$out/table-fixes.txt"      # numbers only: where relative lookup tables are and what they hold (tools: DROIDMONY_TABLE_FIXES)
 find "$out/tree" -type f | sed "s|^$out/tree||" | sort > "$out/tree.txt"
 echo "install: $(wc -l < "$out/tree.txt") libraries, overlay, settings"
