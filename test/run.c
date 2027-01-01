@@ -188,6 +188,10 @@ int main(int argc, char **argv) {
         if (pid < 0) { fprintf(stderr, "%s\n", why); return 1; }
         code = harbor_wait(pid, seconds * 1000);
     }
+    if (getenv("HARBOR_SAY_PLACES")) {      /* test/codereuse-test.sh: code kept and given again, and how many mappings the host has */
+        int maps = 0; FILE *mf = fopen("/proc/self/maps", "r"); if (mf) { int ch; while ((ch = getc(mf)) != EOF) maps += ch == 10; fclose(mf); }
+        harbor_code_places(text, sizeof text); printf("==== host mappings %d; %s\n", maps, text);
+    }
     fflush(stdout);
     harbor_missing(text, sizeof text);
     if (*text && (getenv("HARBOR_VERBOSE") || !strcmp(argv[i], "boot"))) fprintf(stderr, "==== not there:\n%s", text);

@@ -237,6 +237,7 @@ static void note(void) {
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
+    static char places[300], storage[700]; harbor_code_places(places, sizeof places), harbor_storage(storage, sizeof storage);
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n)) memset(&v, 0, sizeof v);
     static char next[NOTES], who[sizeof busy + 1];
@@ -244,9 +245,9 @@ static void note(void) {
     for (int i = 0; i < 24; i++) { const char *b = busy[(busy_at + i) % 24]; if (*b) w += (size_t)snprintf(who + w, sizeof who - w, "%s\n", b); }
     double took = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1e6;
     double drawn[3]; harbor_drawing(drawn);
-    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT), and code that could not be placed again (its process ended)\n%s\nPrograms that ended at once (copies by fork with no program of their own, as appspawn's apps, ended within 3 s)\n%s\nWhat apps said (copies of appspawn: the first and the last lines)\n%s\nAsked for but not there\n%s",
+    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; %s; %s; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT), and code that could not be placed again (its process ended)\n%s\nPrograms that ended at once (copies by fork with no program of their own, as appspawn's apps, ended within 3 s)\n%s\nWhat apps said (copies of appspawn: the first and the last lines)\n%s\nAsked for but not there\n%s",
              CFAbsoluteTimeGetCurrent() - began, harbor_running(), (unsigned long long)pictures, CFAbsoluteTimeGetCurrent() - last_picture, drawn[0], drawn[1], drawn[2], (unsigned long long)v.phys_footprint >> 20, os_proc_available_memory() >> 20, (unsigned long long)m[0] >> 20, (unsigned long long)m[1] >> 20,
-             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, took, who, sampled, uses, list, refused, shorts, apps, missing);
+             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, places, storage, took, who, sampled, uses, list, refused, shorts, apps, missing);
     memcpy(now->notes, next, sizeof next);
     os_unfair_lock_unlock(&one);
 }

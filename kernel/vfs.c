@@ -356,7 +356,45 @@ static int64_t host_read(k_file *f, void *to, uint64_t n, int64_t at) {
     ssize_t r = at < 0 ? read(f->host, to, n) : pread(f->host, to, n, at);
     return r < 0 ? k_errno(errno) : r;
 }
+/* What HarmonyOS writes to the phone's storage, by the folder it goes to (the first three parts of its path), for the report: build 16 took
+ * 1.7 GB of storage in one run of 272 s. Logs (/data/log: hilog, faultlogger, hiview) written in order past LOG_ROOM in one run are left out
+ * (the write "succeeds"): they only say again what the report says, and storage and iOS' budget for writes are small. */
+#define LOG_ROOM (192ull << 20)
+static struct { char where[48]; _Atomic uint64_t bytes; } writers[96];
+static _Atomic uint64_t written_all, written_logs, logs_left_out;
+static k_lock writers_l = K_LOCK_INIT;
+static void count_write(const char *path, uint64_t n) {
+    atomic_fetch_add(&written_all, n);
+    char w[48]; int parts = 0, want = path && (!strncmp(path, "/data/app/", 10) || !strncmp(path, "/data/service/", 14)) ? 4 : 3; size_t i = 0;
+    for (; path && path[i] && i < sizeof w - 1; i++) { if (path[i] == '/' && i && ++parts == want) break; w[i] = path[i]; }
+    w[i] = 0;
+    if (!path) strcpy(w, "?");
+    lock(&writers_l);
+    int k = 0;
+    while (k < (int)LEN(writers) && writers[k].where[0] && strcmp(writers[k].where, w)) k++;
+    if (k == (int)LEN(writers)) k--;                /* the last one takes the rest */
+    if (!writers[k].where[0]) snprintf(writers[k].where, sizeof writers[k].where, "%s", k == (int)LEN(writers) - 1 ? "(others)" : w);
+    unlock(&writers_l);
+    atomic_fetch_add(&writers[k].bytes, n);
+}
+void harbor_storage(char *text, size_t room) {
+    size_t at = (size_t)snprintf(text, room, "written to storage in this run: %llu MB (logs %llu MB, %llu MB of them left out past %llu MB)", (unsigned long long)written_all >> 20,
+                                 (unsigned long long)written_logs >> 20, (unsigned long long)logs_left_out >> 20, LOG_ROOM >> 20);
+    bool used[LEN(writers)] = { 0 };
+    for (int n = 0; n < 8 && at < room - 80; n++) {
+        int best = -1;
+        for (int k = 0; k < (int)LEN(writers); k++) if (writers[k].where[0] && !used[k] && (best < 0 || writers[k].bytes > writers[best].bytes)) best = k;
+        if (best < 0 || writers[best].bytes < (1 << 20)) break;
+        used[best] = true;
+        at += (size_t)snprintf(text + at, room - at, "%s %s %llu MB", n ? "," : ";", writers[best].where, (unsigned long long)writers[best].bytes >> 20);
+    }
+}
 static int64_t host_write(k_file *f, const void *p, uint64_t n, int64_t at) {
+    if (f->path && !strncmp(f->path, "/data/log/", 10)) {
+        if (at < 0 && atomic_fetch_add(&written_logs, n) > LOG_ROOM) { atomic_fetch_add(&logs_left_out, n); return (int64_t)n; }
+        if (at >= 0) atomic_fetch_add(&written_logs, n);
+    }
+    if (n) count_write(f->path, n);
     if (at < 0 && (f->flags & O_L_APPEND)) lseek(f->host, 0, SEEK_END);
     ssize_t r = at < 0 ? write(f->host, p, n) : pwrite(f->host, p, n, at);
     if (r > 0 && f->p) k_notify(f->p, IN_L_MODIFY, 0);

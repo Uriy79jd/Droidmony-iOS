@@ -78,6 +78,10 @@ const char *k_port_describe(uint64_t at) {          /* the host's line of /proc/
  * HARBOR_OLD_CODE_PLACING=1: as build 15 did it, to show what happened. */
 bool k_host_same_code(void *at, size_t len, int fd, off_t off);
 bool k_host_any_code(void *at, size_t len);
+bool k_port_code_stays(void) {
+    const char *k = getenv("HARBOR_KEEP_CODE"), *i = getenv("HARBOR_IOS_CODE");
+    return k ? *k == '1' : i && *i == '1';
+}
 bool k_port_old_placing(void) { static int o = -1; if (o < 0) { const char *e = getenv("HARBOR_OLD_CODE_PLACING"); o = e && *e == '1'; } return o; }
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) {
     if (!k_port_old_placing() && k_host_same_code((void *)at, len, packs[pack], (off_t)off)) return true;

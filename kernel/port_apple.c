@@ -306,6 +306,7 @@ static void probe(void) {
     k_say("memory rules: %d %d %d(%d) %d %d %d %d %d %d %d %d %d", r[0], r[1], r[2], first, r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
 }
 bool k_port_old_placing(void) { return false; }
+bool k_port_code_stays(void) { return !TARGET_OS_OSX; }
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) { return same_code(at, packs[pack] + off, len) || share(at, packs[pack] + off, len, FALSE); }
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len) { memcpy(to, packs[pack] + off, len); }
 

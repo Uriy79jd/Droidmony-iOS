@@ -32,7 +32,9 @@ void harbor_memory(uint64_t of[4]);         /* bytes of address space: all, code
 void harbor_busy(char *text, size_t room);  /* one line: which threads used the processor since the last call */
 void harbor_sample(void);                    /* looks at what every busy thread does right now; harbor_sampled tells what was found, in shares of one core */
 void harbor_sampled(char *text, size_t room);
-void harbor_uses(char *text, size_t room);  /* what the address space goes to */
+void harbor_uses(char *text, size_t room);
+void harbor_code_places(char *text, size_t room);
+void harbor_storage(char *text, size_t room);      /* what HarmonyOS wrote to storage in this run, by folder (vfs.c) */  /* code no program has any more, kept for the next (mem.c) */  /* what the address space goes to */
 void harbor_refused(char *text, size_t room);        /* memory to run code that no signed pack holds, refused (kernel/mem.c) */
 void harbor_short_lives(char *text, size_t room);    /* copies (apps from appspawn) that ended within 3 s: names, counts, their last calls (kernel/proc.c) */
 void harbor_app_log(char *text, size_t room);        /* what apps said to the log: the first and the last lines (kernel/harbor.c) */

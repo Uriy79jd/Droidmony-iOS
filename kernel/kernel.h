@@ -408,6 +408,7 @@ void k_port_addresses(void);
 const char *k_port_describe(uint64_t at);
 void k_check_memory(k_memory *m);              /* says where the host allows less than the list of m says: a crash report */  /* the host's view of an address, for crash reports */                /* says which great parts are free */
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len);
+bool k_port_code_stays(void);              /* a place where a pack's code was mapped is the pack's for good (iOS; Linux: HARBOR_IOS_CODE=1, HARBOR_KEEP_CODE=1): code is kept, never unmapped (mem.c) */
 bool k_port_old_placing(void);              /* Linux, HARBOR_OLD_CODE_PLACING=1: code placed again as build 15 did (to show its end) */
 void k_port_read_code(int pack, uint64_t off, void *to, uint64_t len);
 int64_t k_port_shm_new(uint64_t size);      /* a handle */

@@ -19,6 +19,7 @@ static int first_after(k_memory *m, uint64_t at) {          /* the first region 
     return lo;
 }
 static void shm_free(k_shm *s);
+static void gone(const k_region *r, uint64_t a, uint64_t b);
 static void drop(k_region *r) {
     free(r->name);
     if (r->shared && r->obj) { k_shm *s = (k_shm *)r->obj; if (atomic_fetch_sub(&s->refs, 1) == 1) shm_free(s); }
@@ -181,9 +182,189 @@ k_memory *k_memory_new(void) {
 }
 void k_memory_put(k_memory *m) {
     if (atomic_fetch_sub(&m->refs, 1) != 1) return;
-    for (int i = 0; i < m->n; i++) { munmap((void *)m->r[i].at, m->r[i].len); drop(&m->r[i]); }
+    for (int i = 0; i < m->n; i++) { gone(&m->r[i], m->r[i].at, m->r[i].at + m->r[i].len); drop(&m->r[i]); }
     free(m->r), free(m);
     k_rooms_keep();
+}
+
+/* ---- places of code that stay ----
+ * On the iPhone a place where a page of a signed pack was mapped to run is the pack's for good: munmap or vm_deallocate there only takes the
+ * rights away (---/---), and the place stays taken ("memory rules" at every start). Build 16 unmapped the code of every program that ended,
+ * and left each such place dead: some 6,000 programs in 272 s (restart loops, sh, chown, iptables), until the 64 GB that HarmonyOS has on the
+ * phone had no 26 MB in one piece left for foundation, and the display manager there never started (black screen). So code is never unmapped:
+ * code that no program has any more stays where it is, as it was signed and runnable, kept with the addresses behind it that the program had
+ * (its data and .bss, held without rights), and the next program that maps the same part of the same program (a library loaded again, any
+ * process) is given that place. Only where code stays (iOS; Linux with HARBOR_IOS_CODE=1 or HARBOR_KEEP_CODE=1). */
+typedef struct { const k_program *g; uint64_t at, off, len, held; } kept_code;     /* code [at, at + len) is g's from off; held: addresses behind it */
+static kept_code *kept; static int n_kept, cap_kept, last_kept = -1;
+static k_lock kept_l = K_LOCK_INIT;
+static uint64_t kept_bytes, held_bytes, reused_n, reused_bytes, kept_total, asked_n, none_n, short_n, taken_n;
+static bool is_code(const k_region *r) {
+    const k_program *g = r && r->obj && !r->shared ? r->obj : NULL;
+    return g && (r->prot & 4) && r->off < g->code_size;
+}
+static void keep_code(const k_program *g, uint64_t at, uint64_t off, uint64_t len) {
+    lock(&kept_l);
+    kept_bytes += len, kept_total += len;
+    if (last_kept >= 0 && last_kept < n_kept) {
+        kept_code *k = &kept[last_kept];
+        if (k->g == g && !k->held && k->at + k->len == at && k->off + k->len == off) { k->len += len; unlock(&kept_l); return; }
+    }
+    if (n_kept == cap_kept) kept = realloc(kept, sizeof *kept * (size_t)(cap_kept = cap_kept ? cap_kept * 2 : 256));
+    kept[n_kept] = (kept_code){ g, at, off, len, 0 };
+    last_kept = n_kept++;
+    unlock(&kept_l);
+}
+/* [a, b) right behind the code kept last, inside its program's span: held for it (no rights; a reservation as k_port_reserve makes). Returns
+ * where the held part ends (a: none). */
+static uint64_t hold(uint64_t a, uint64_t b) {
+    uint64_t to = a;
+    lock(&kept_l);
+    if (last_kept >= 0 && last_kept < n_kept) {
+        kept_code *k = &kept[last_kept];
+        uint64_t end = k->at + k->len + k->held, span = k->at - k->off + UP(k->g->span);
+        if (end == a && a < span) {
+            to = MIN(b, span);
+            if (mmap((void *)a, to - a, PROT_NONE, ANON, -1, 0) == MAP_FAILED) to = a;
+            else k->held += to - a, held_bytes += to - a;
+        }
+    }
+    unlock(&kept_l);
+    return to;
+}
+static bool code_stays(void) { static int s = -1; if (s < 0) s = k_port_code_stays(); return s; }
+#ifdef __linux__
+/* Linux tests (HARBOR_KEEP_SHADOW=1, where code does not stay: a boot that the host's limit of 65,530 mappings does not end early): how
+ * great the kept code would grow, had it been kept: each part that goes is written down by its program and part, and a part mapped
+ * again takes one such away. Said with the places (harbor_code_places). */
+static bool shadow(void) { static int s = -1; if (s < 0) s = !code_stays() && getenv("HARBOR_KEEP_SHADOW"); return s; }
+static kept_code *shadows; static int n_shadows, cap_shadows; static uint64_t shadow_bytes, shadow_peak, shadow_taken;
+static void shadow_keep(const k_program *g, uint64_t off, uint64_t len) {
+    lock(&kept_l);
+    if (n_shadows == cap_shadows) shadows = realloc(shadows, sizeof *shadows * (size_t)(cap_shadows = cap_shadows ? cap_shadows * 2 : 256));
+    shadows[n_shadows++] = (kept_code){ g, 0, off, len, 0 };
+    shadow_bytes += len, shadow_peak = MAX(shadow_peak, shadow_bytes);
+    unlock(&kept_l);
+}
+static void shadow_take(const k_program *g, uint64_t off, uint64_t len) {
+    if (off % PAGE || off >= g->code_size) return;
+    uint64_t c = MIN(UP(len), UP(g->code_size - off));
+    lock(&kept_l);
+    for (int i = n_shadows; i--;) if (shadows[i].g == g && shadows[i].off == off && shadows[i].len == c) { shadow_bytes -= c, shadow_taken++; shadows[i] = shadows[--n_shadows]; break; }
+    unlock(&kept_l);
+}
+#else
+static bool shadow(void) { return false; }
+static void shadow_keep(const k_program *g, uint64_t off, uint64_t len) { (void)g, (void)off, (void)len; }
+static void shadow_take(const k_program *g, uint64_t off, uint64_t len) { (void)g, (void)off, (void)len; }
+static uint64_t shadow_bytes, shadow_peak, shadow_taken; static int n_shadows;
+#endif
+/* What nobody has any more of [a, b) of r goes: its code is kept, the rest unmapped (or held behind code kept just before). */
+static void gone(const k_region *r, uint64_t a, uint64_t b) {
+    if (a >= b) return;
+    if (shadow() && r && is_code(r)) {
+        const k_program *g = r->obj;
+        uint64_t ce = MIN(r->at + r->len, r->at + UP(g->code_size - r->off)), x = MAX(a, r->at), y = MIN(b, ce);
+        if (x < y) shadow_keep(g, r->off + (x - r->at), y - x);
+    }
+    if (code_stays()) {
+        if (r && is_code(r)) {
+            const k_program *g = r->obj;
+            uint64_t ce = MIN(r->at + r->len, r->at + UP(g->code_size - r->off)), x = MAX(a, r->at), y = MIN(b, ce);
+            if (a < x) gone(NULL, a, x);
+            if (x < y) keep_code(g, x, r->off + (x - r->at), y - x);
+            a = MAX(a, y);
+            if (a >= b) return;
+        }
+        a = hold(a, b);
+        if (a >= b) return;
+    }
+    munmap((void *)a, b - a);
+}
+/* A place for g's code from off, len long, kept from a program before that had the same part of it: where it starts (0: none). The
+ * addresses behind the code that it needs are held already, or free. */
+static uint64_t take_kept(const k_program *g, uint64_t off, uint64_t len) {
+    if (shadow()) shadow_take(g, off, len);
+    if (!code_stays() || off % PAGE || off >= g->code_size) return 0;
+    uint64_t c = MIN(UP(len), UP(g->code_size - off)), at = 0;
+    len = UP(len);
+    lock(&kept_l);
+    asked_n++;
+    bool some = false, cover = false;
+    for (int i = n_kept; i-- && !at;) {
+        kept_code k = kept[i];
+        if (k.g != g) continue;
+        some = true;
+        /* the same part exactly: a part of a greater one given out would leave the rest of no use to the next that loads the whole program
+         * (HUAWEI's loader maps a library's first page, and the page with its section headers, alone first) */
+        if (k.off != off || k.len != c) continue;
+        cover = true;
+        uint64_t base = k.at + (off - k.off), end = base + len, code_end = k.at + k.len, mine = code_end + k.held;
+        if (end > mine && !k_port_reserve(MAX(mine, base + c), end - MAX(mine, base + c))) continue;
+        at = base;
+        /* what is left of it: the code before, the code behind (with what is held), or what is held behind */
+        if (n_kept + 2 > cap_kept) kept = realloc(kept, sizeof *kept * (size_t)(cap_kept = cap_kept * 2 + 4));
+        n_kept--; kept[i] = kept[n_kept];
+        if (last_kept == i) last_kept = -1; else if (last_kept == n_kept) last_kept = i;
+        kept_bytes -= k.len, held_bytes -= k.held;
+        if (base > k.at) { kept[n_kept++] = (kept_code){ g, k.at, k.off, base - k.at, 0 }; kept_bytes += base - k.at; }
+        if (end < code_end) { kept[n_kept++] = (kept_code){ g, end, k.off + (end - k.at), code_end - end, k.held }; kept_bytes += code_end - end, held_bytes += k.held; }
+        else if (end < mine) munmap((void *)end, mine - end);
+        reused_n++, reused_bytes += MIN(end, code_end) - base;
+    }
+    if (!at) { if (!some) none_n++; else if (!cover) short_n++; else taken_n++; }
+#ifdef __linux__
+    if (!at && some && getenv("HARBOR_DEBUG_KEPT")) {
+        static int said; if (said++ < 40) {
+            k_say("kept: none for %s off %#llx len %#llx (code %#llx span %#llx)%s", g->path, (unsigned long long)off, (unsigned long long)len, (unsigned long long)g->code_size, (unsigned long long)g->span, cover ? " (behind it taken)" : "");
+            for (int i = 0, n = 0; i < n_kept && n < 6; i++) if (kept[i].g == g) n++, k_say("    kept %#llx+%#llx off %#llx held %#llx", (unsigned long long)kept[i].at, (unsigned long long)kept[i].len, (unsigned long long)kept[i].off, (unsigned long long)kept[i].held);
+        }
+    }
+#endif
+    unlock(&kept_l);
+    return at;
+}
+/* A program wants [at, at + len) at that place (MAP_FIXED): what is held there behind kept code is given up (the code stays). */
+static bool unhold(uint64_t at, uint64_t len) {
+    bool any = false;
+    lock(&kept_l);
+    for (int i = 0; i < n_kept; i++) {
+        kept_code *k = &kept[i];
+        uint64_t a = k->at + k->len, b = a + k->held, x = MAX(a, at);
+        if (!k->held || x >= b || at + len <= a) continue;
+        munmap((void *)x, b - x);
+        held_bytes -= b - x, k->held = x - a, any = true;
+    }
+    unlock(&kept_l);
+    return any;
+}
+#ifdef __linux__
+/* Linux tests (HARBOR_DEBUG_KEPT=1, msh.c every 10 s): which programs' code is kept most, in how many places and of which parts */
+void k_kept_debug(void) {
+    if (!getenv("HARBOR_DEBUG_KEPT")) return;
+    lock(&kept_l);
+    static struct { const k_program *g; int n; uint64_t bytes, off, len; int same; } top[4096]; int nt = 0;
+    for (int i = 0; i < n_kept; i++) {
+        int j = 0; while (j < nt && top[j].g != kept[i].g) j++;
+        if (j == nt) { if (nt == (int)LEN(top)) continue; top[nt++] = (typeof(top[0])){ kept[i].g, 0, 0, kept[i].off, kept[i].len, 0 }; }
+        top[j].n++, top[j].bytes += kept[i].len, top[j].same += top[j].off == kept[i].off && top[j].len == kept[i].len;
+    }
+    for (int k = 0; k < 12; k++) {
+        int b = -1; for (int j = 0; j < nt; j++) if (top[j].n && (b < 0 || top[j].bytes > top[b].bytes)) b = j;
+        if (b < 0) break;
+        k_say("kept most: %s in %d places, %llu MB (%d of them +%#llx len %#llx; code %#llx)", top[b].g->path, top[b].n, (unsigned long long)top[b].bytes >> 20, top[b].same, (unsigned long long)top[b].off, (unsigned long long)top[b].len, (unsigned long long)top[b].g->code_size);
+        top[b].n = 0;
+    }
+    unlock(&kept_l);
+}
+#endif
+void harbor_code_places(char *text, size_t room) {
+    lock(&kept_l);
+    if (shadow()) { snprintf(text, room, "code that would be kept (HARBOR_KEEP_SHADOW): %llu MB in %d places now, %llu MB at most, %llu times given again", (unsigned long long)shadow_bytes >> 20, n_shadows, (unsigned long long)shadow_peak >> 20, (unsigned long long)shadow_taken); unlock(&kept_l); return; }
+    snprintf(text, room, "code no program has, kept for the next: %llu MB in %d places (%llu MB beside them held), given again %llu times (%llu MB) of %llu asked (none of it kept %llu, too short %llu, behind it taken %llu); %llu MB kept in all",
+             (unsigned long long)kept_bytes >> 20, n_kept, (unsigned long long)held_bytes >> 20, (unsigned long long)reused_n, (unsigned long long)reused_bytes >> 20,
+             (unsigned long long)asked_n, (unsigned long long)none_n, (unsigned long long)short_n, (unsigned long long)taken_n, (unsigned long long)kept_total >> 20);
+    unlock(&kept_l);
 }
 
 /* ---- putting things into reserved places ---- */
@@ -365,7 +546,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
     if (fixed) {
         if ((flags & L_MAP_FIXED_NOREPLACE) && owned(m, base, len)) return -L_EEXIST;
         if (!wholly_owned(m, base, len)) {
-            if (!k_port_reserve(base, len)) {
+            if (!k_port_reserve(base, len) && !(unhold(base, len) && k_port_reserve(base, len))) {
                 if (owned(m, base, len)) {                  /* partly ours: the rest piece by piece */
                     for (uint64_t a = base; a < base + len; a += PAGE)
                         if (!owned(m, a, PAGE) && !k_port_reserve(a, PAGE)) return flags & L_MAP_FIXED_NOREPLACE ? -L_EEXIST : -L_ENOMEM;
@@ -377,7 +558,14 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         }
     } else {
         base = 0;
-        if (at && at % PAGE == 0) base = (uint64_t)k_port_reserve(at, len);
+        /* the same part of the same program, mapped as code (a loader's first mapping of a library): where a program had it before, if
+         * nobody has it now */
+        if (!anon && !shared && !(prot & PROT_WRITE) && (f->ops == &k_program_ops || (f->inside && off >= INSIDE))) {
+            const k_program *g = f->p; uint64_t o = off;
+            if (f->inside) { const k_inside *i = k_inside_at(f, off); g = i ? i->prog : NULL; o = i ? off - INSIDE - i->at : 0; }
+            if (g) base = take_kept(g, o, len);
+        }
+        if (!base && at && at % PAGE == 0) base = (uint64_t)k_port_reserve(at, len);
         if (!base && len == ROOM) base = room();
         while (!base && !(base = (uint64_t)k_port_reserve(0, len)) && room_given_up()) { }
         if (!base) { k_say("%s[%d]: no place for %llu MB", PROC->comm, PROC->pid, (unsigned long long)len >> 20); k_port_addresses(); return -L_ENOMEM; }
@@ -417,7 +605,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         if (!place_host(f->host, base, len, off, prot, shared) || ((p & 4) && mprotect((void *)base, len, prot | PROT_EXEC))) e = -L_EACCES;
         r.name = f->path ? strdup(f->path) : NULL, r.obj = NULL;        /* shared: a fork must leave it alone. Put back as a copy, what is written there would reach nobody else */
     } else e = -L_ENODEV;
-    if (e) { if (!fixed) munmap((void *)base, len); if (r.obj && r.shared) drop(&r); return e; }
+    if (e) { if (!fixed) gone(&r, base, base + len); if (r.obj && r.shared) drop(&r); return e; }
     if (!anon || shared) k_journal("map", base, len, prot | (p & 4 ? 4 : 0), "%s %s off %#llx%s", anon ? "shared-anon" : f->ops == &k_program_ops || f->inside ? "program" : f->ops->map ? f->ops->name : "file",
                                    r.name ? r.name : f && f->path ? f->path : "?", (unsigned long long)off, shared ? " shared" : "");
     lock(&m->l);
@@ -429,15 +617,15 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
 static bool on_it(uint64_t at, uint64_t len) { k_thread *t = k_self(); return t->r.sp >= at && t->r.sp <= at + len; }
 
 /* Really unmaps [at, end), except for what a process that is out still has there. */
-static void unmap(k_memory *m, uint64_t at, uint64_t end, const k_saved *s) {
+static void unmap(k_memory *m, uint64_t at, uint64_t end, const k_saved *s, const k_region *r) {
     for (; s; s = s->next)
         for (int i = 0; i < s->n && at < end; i++) {
             uint64_t a = s->r[i].at, b = a + s->r[i].len;
             if (b <= at || a >= end) continue;
-            if (a > at) unmap(m, at, a, s->next);
+            if (a > at) unmap(m, at, a, s->next, r);
             at = b;
         }
-    if (at < end) munmap((void *)at, end - at);
+    if (at < end) gone(r, at, end);
 }
 int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len) {
     if (at % PAGE) { uint64_t d = UP(at) - at; if (len <= d) return 0; at += d, len -= d; }
@@ -449,7 +637,7 @@ int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len) {
     k_journal("unmap", at, len, 0, "%s", "");
     for (int i = first_after(m, at); i < m->n && m->r[i].at < at + len; i++) {
         uint64_t a = MAX(at, m->r[i].at), b = MIN(at + len, m->r[i].at + m->r[i].len);
-        unmap(m, a, b, m->out);
+        unmap(m, a, b, m->out, &m->r[i]);
     }
     cut(m, at, len);
     unlock(&m->l);
@@ -544,10 +732,15 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
 }
 
 int64_t k_load(k_memory *m, const k_program *g) {
-    uint64_t at = (uint64_t)k_port_reserve(0, g->span);
+    uint64_t at = take_kept(g, 0, g->span);
+    if (!at) at = (uint64_t)k_port_reserve(0, g->span);
     if (!at) return -L_ENOMEM;
     if (!place_program(g, at, g->span, 0, PROT_READ, false) ||
-        (g->span > g->code_size && mprotect((void *)(at + g->code_size), g->span - g->code_size, PROT_READ | PROT_WRITE))) { munmap((void *)at, g->span); return -L_ENOMEM; }
+        (g->span > g->code_size && mprotect((void *)(at + g->code_size), g->span - g->code_size, PROT_READ | PROT_WRITE))) {
+        k_region r = { .at = at, .len = g->span, .prot = 5, .obj = (void *)g };
+        gone(&r, at, at + g->span);
+        return -L_ENOMEM;
+    }
     k_journal("load", at, g->span, 5, "%s pack%d+%#llx data.bin+%#llx code %#llx", g->path, g->pack, (unsigned long long)g->code_at, (unsigned long long)g->data_at, (unsigned long long)g->code_size);
     lock(&m->l);
     note(m, (k_region){ .at = at, .len = g->code_size, .prot = 5, .obj = g, .name = strdup(g->path) });
@@ -724,6 +917,16 @@ static void unlist(k_memory *m, k_saved *s) { k_saved **q = &m->out; while (*q !
 void k_forget_saved(k_memory *m, k_saved *s) {
     lock(&m->l);
     unlist(m, s);
+    /* What only it had (nobody in has it there, nor another that is out) goes: else it stayed on the host for ever, its code too (a copy of
+     * appspawn's that loaded libraries of its own and ended while out). */
+    for (int i = 0; i < s->n; i++) {
+        uint64_t at = s->r[i].at, end = at + s->r[i].len;
+        for (int j = first_after(m, at); j < m->n && at < end && m->r[j].at < end; j++) {
+            if (m->r[j].at > at) unmap(m, at, m->r[j].at, m->out, &s->r[i]);
+            at = MAX(at, m->r[j].at + m->r[j].len);
+        }
+        if (at < end) unmap(m, at, end, m->out, &s->r[i]);
+    }
     for (int i = 0; i < s->n; i++) { drop(&s->r[i]); if (s->copy[i]) { munmap(s->copy[i], s->r[i].len); k_journal("unsaved", (uint64_t)s->copy[i], s->r[i].len, 0, "forgotten"); } }
     unlock(&m->l);
     free(s->r), free(s->copy), free(s);
@@ -744,7 +947,7 @@ int k_restore_memory(k_memory *m, k_saved *s) {
         intact[i] = j < m->n && same_region(&m->r[j], &s->r[i]);
     }
     /* What nobody has any more goes. */
-    for (int i = 0; i < m->n; i++) { unmap(m, m->r[i].at, m->r[i].at + m->r[i].len, m->out); drop(&m->r[i]); }
+    for (int i = 0; i < m->n; i++) { unmap(m, m->r[i].at, m->r[i].at + m->r[i].len, m->out, &m->r[i]); drop(&m->r[i]); }
     unlist(m, s);
     m->n = 0;
     for (int i = 0; i < s->n; i++) {
