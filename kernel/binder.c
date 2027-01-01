@@ -164,7 +164,7 @@ static void free_buffer(bproc *p, buffer *b, bthread *mine, wakes *w) {
     if (n) {
         n->uses--;
         if (b->async) { work *k = work_take(&n->async); if (k) give_proc(p, k, w); else n->async_busy = false; }
-        else n->strong--;
+        n->strong--;
         node_changed(n, mine, w);
     }
     drop_buffer(p, b);
@@ -222,8 +222,12 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
         if (!n || !n->p || n->p->dead) { if (!n) refused("no such handle", d->target, p, NULL, d); t->error = (uint32_t)d->target && !n ? 0x7211 : 0x7205; unlock(&L); return 0; }
         to = n->p;
         if (!(d->flags & 1)) for (call *x = t->stack; x; x = x->from == t ? x->from_parent : x->to_parent) if (x->from && x->from->p == to) { tt = x->from; break; }
-        n->uses++;
-        if (!(d->flags & 1)) n->strong++;
+        /* Every call holds the node it is for, as Linux (binder_get_node_refs_for_txn: a strong local reference, one-way calls too) until
+         * its buffer is freed. Until build 18 one-way calls did not: the last handle to an object let go while a one-way call to it was still
+         * queued told its owner BR_RELEASE and BR_DECREFS, the owner freed it, and the call then arrived at freed memory (libutils
+         * RefCounter::AttemptIncStrongRef from BinderInvoker::GeneralServiceSendRequest, address 0 or a jump into text: push_manager,
+         * hiview, resource_schedule, msdp, ui_service on the phone and on Linux). */
+        n->uses++, n->strong++;
     }
     /* A one-way call may not use up the room that answers need. */
     /* FLAT_BINDER_FLAG_TXN_SECURITY_CTX: the callee wants to know the caller's SELinux context (samgr asks it of every system ability) */
@@ -303,7 +307,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
     if (to->dead) ok = false, error = 0x7205;
     if (!ok) {
         if (b && !to->dead) { release_objects(to, b, done, t, &w); drop_buffer(to, b); }
-        if (n) { n->uses--; if (!(d->flags & 1)) n->strong--; node_changed(n, NULL, &w); }
+        if (n) { n->uses--, n->strong--; node_changed(n, NULL, &w); }
         t->error = error;
         if (reply) { fail_call(in, 0x7211, &w); free(in); }
         free(c);

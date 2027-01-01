@@ -30,6 +30,25 @@ static bool id_used(int id) {
 static int new_id(void) { do last_id = last_id >= 4000000 ? 300 : last_id + 1; while (id_used(last_id)); return last_id; }
 
 /* ---- signals ---- */
+/* A process's signal actions are four words each, changed by sigaction in one thread while another delivers a signal. Until build 18 the one
+ * delivering read the handler twice (is there one? then jump to it) and another thread's sigaction(SIG_DFL) in between (faultloggerd's
+ * handler does exactly that on its way out, while the signal it raised again waits for another thread) sent the program to address 0. On
+ * the iPhone running at an address that is not code ends the whole app (build 18: CODESIGNING, "memory: 0 is not in any region", pc 0, the
+ * link register at musl's __restore_rt = the restorer of a signal frame made a moment before). So every read and change of an action is
+ * under k_acts, and a delivery works on one copy of it. */
+k_lock k_acts;
+_Atomic uint64_t k_bad_jumps;
+void k_action_get(k_process *p, int sig, k_action *out) { lock(&k_acts); *out = p->act[sig]; unlock(&k_acts); }
+void k_action_set(k_process *p, int sig, const k_action *in, k_action *old) { lock(&k_acts); if (old) *old = p->act[sig]; if (in) p->act[sig] = *in; unlock(&k_acts); }
+/* May the program be sent to at? Only where it has code: on the iPhone anywhere else ends the whole app, not just this program. */
+/* The programs on the way to the setup screen (SceneBoard, the startup guide): when each began and how it ended, always said (the report keeps
+ * Harbor's own lines from the start), so that a phone run shows whether they ran at all and for how long. */
+bool k_setup_path(const char *name) { return strstr(name, "sceneboa") || strstr(name, "startupg") || strstr(name, "oobe"); }
+bool k_runnable(k_process *p, uint64_t at) {
+    k_region r;
+    if (at < 0x10000 || (at & 3) || !k_region_find(p->mem, at, &r) || !(r.prot & 4)) return false;
+    return k_port_runnable(at);
+}
 static uint64_t ignored(k_process *p) {
     uint64_t m = 0;
     for (int s = 1; s <= 64; s++) if (p->act[s].handler == 1 || (!p->act[s].handler && (IGNORED_BY_DEFAULT & BIT(s)))) m |= BIT(s);
@@ -246,7 +265,7 @@ static bool run_handler(k_thread *t, int sig, const int64_t info[4], k_action *a
     t->r.x[29] = at + offsetof(k_frame, record), t->r.x[30] = a->restorer;
     t->r.sp = at, t->r.pc = a->handler;
     atomic_fetch_or(&t->blocked, (a->mask | (a->flags & SA_L_NODEFER ? 0 : BIT(sig))) & ~(BIT(L_SIGKILL) | BIT(L_SIGSTOP)));
-    if (a->flags & SA_L_RESETHAND) a->handler = 0;
+    if (a->flags & SA_L_RESETHAND) { lock(&k_acts); if (t->proc->act[sig].handler == a->handler) t->proc->act[sig].handler = 0; unlock(&k_acts); }
     return true;
 }
 
@@ -262,6 +281,12 @@ int64_t k_sigreturn(k_thread *t) {
     if (f->uc.ss_flags != 1) t->alt_sp = f->uc.sp, t->alt_size = f->uc.ss_flags & 2 ? 0 : f->uc.ss_size;
     free(f);
     t->full = true;
+    if (!k_runnable(t->proc, t->r.pc)) {        /* back to where there is no code (a frame the program changed): SIGSEGV there, not a jump */
+        k_say("%s[%d/%d] returns from a signal to %#llx, not code of the program: SIGSEGV", t->proc->comm, t->proc->pid, t->tid, (unsigned long long)t->r.pc);
+        k_bad_jumps++;
+        lock(&k_acts); t->proc->act[L_SIGSEGV].handler = 0; unlock(&k_acts);
+        k_fault(t, L_SIGSEGV, t->r.pc, 1);
+    }
     return 0;
 }
 
@@ -305,11 +330,21 @@ static void say_end(k_thread *t, int sig, const int64_t info[4]) {
         k_say("    x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)t->r.x[i], (unsigned long long)t->r.x[i + 1], (unsigned long long)t->r.x[i + 2], i + 3 < 31 ? (unsigned long long)t->r.x[i + 3] : 0ull);
 }
 
+/* The fault itself, before the program's own handler (faultloggerd's) raises it again: the "ended by signal" line that follows carries the
+ * raised one, whose address is always 0 (builds 15-18: every "address 0" in the reports was that, not a null pointer). */
+static _Atomic int faults_said;
 void k_fault(k_thread *t, int sig, uint64_t address, int code) {
     int64_t info[4] = { code, 0, 0, (int64_t)address };
-    uint64_t h = t->proc->act[sig].handler;
+    if (atomic_fetch_add(&faults_said, 1) < 300) {
+        char pc[300], lr[300], at[300];
+        describe(t->proc, t->r.pc, pc, sizeof pc), describe(t->proc, t->r.x[30], lr, sizeof lr), describe(t->proc, address, at, sizeof at);
+        k_say("fault: %s[%d/%d %s] signal %d (code %d) at %s, from %s, address %s", t->proc->comm, t->proc->pid, t->tid, t->name, sig, code, pc, lr, at);
+    }
     if (k_verbose > 1) say_end(t, sig, info);
+    lock(&k_acts);
+    uint64_t h = t->proc->act[sig].handler;
     if (h <= 1 || (t->blocked & BIT(sig))) { t->proc->act[sig].handler = 0; atomic_fetch_and(&t->blocked, ~BIT(sig)); }
+    unlock(&k_acts);
     memcpy(t->info[sig], info, sizeof info);
     atomic_fetch_or(&t->pending, BIT(sig));
 }
@@ -339,7 +374,17 @@ int k_way_out(k_thread *t, bool call, int64_t result) {
         int64_t info[4];
         int sig = waiting_signals(t) ? next_signal(t, info) : 0;
         if (!sig) break;
-        k_action *a = &p->act[sig];
+        k_action copy; k_action_get(p, sig, &copy);
+        k_action *a = &copy;
+        /* a handler where the program has no code: as Linux, where the program would fault at once at the handler, but it ends here
+         * (on the iPhone the jump would end the whole app) */
+        if (sig != L_SIGKILL && a->handler > 1 && (!k_runnable(p, a->handler) || !k_runnable(p, a->restorer))) {
+            k_say("%s[%d/%d] signal %d: its handler %#llx (restorer %#llx) is not code of the program: it ends with SIGSEGV instead of running there",
+                  p->comm, p->pid, t->tid, sig, (unsigned long long)a->handler, (unsigned long long)a->restorer);
+            k_bad_jumps++;
+            info[3] = (int64_t)(k_runnable(p, a->handler) ? a->restorer : a->handler);
+            sig = L_SIGSEGV, a->handler = 0; info[0] = 1, info[1] = info[2] = 0;
+        }
         if (sig == L_SIGKILL || (!a->handler && !(IGNORED_BY_DEFAULT & BIT(sig)))) {
             if (STOPS & BIT(sig)) { p->stopped = true; lock(&k_tasks); for (k_thread *o = p->threads; o; o = o->next) if (o != t) k_interrupt(o); unlock(&k_tasks); continue; }
             say_end(t, sig, info);
@@ -351,7 +396,7 @@ int k_way_out(k_thread *t, bool call, int64_t result) {
         if (a->handler <= 1) continue;
         if (again && result == -RESTART_AGAIN && (a->flags & SA_L_RESTART)) t->r.x[0] = t->x0, t->r.pc -= 4;
         again = false;
-        if (!run_handler(t, sig, info, a)) { a->handler = 0; atomic_fetch_or(&t->pending, BIT(L_SIGSEGV)); p->act[L_SIGSEGV].handler = 0; memset(t->info[L_SIGSEGV], 0, 32); }
+        if (!run_handler(t, sig, info, a)) { lock(&k_acts); p->act[sig].handler = 0, p->act[L_SIGSEGV].handler = 0; unlock(&k_acts); atomic_fetch_or(&t->pending, BIT(L_SIGSEGV)); memset(t->info[L_SIGSEGV], 0, 32); }
     }
     if (again) t->r.x[0] = t->x0, t->r.pc -= 4;     /* the same call once more, from the jump that led here */
     else t->deadline = 0;
@@ -660,7 +705,7 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
     else if (p->pid == 1 && !strcmp(p->ctx, "u:r:kernel:s0") && !strcmp(p->comm, "init")) strcpy(p->ctx, "u:r:init:s0");
     unlock(&k_tasks);
     free(e);
-    for (int s = 1; s <= 64; s++) if (p->act[s].handler > 1) p->act[s] = (k_action){ 0 };
+    lock(&k_acts); for (int s = 1; s <= 64; s++) if (p->act[s].handler > 1) p->act[s] = (k_action){ 0 }; unlock(&k_acts);
     for (int i = 0; i < p->nfd; i++) {
         lock(&p->files_l);
         k_file *c = p->cloexec[i] ? p->fd[i] : NULL;
@@ -893,6 +938,7 @@ static void process_gone(k_process *p) {
     k_share_leave(p);
     if (m) k_memory_put(m);
     if (k_verbose) k_say("%s[%d] ended, status %#x", p->comm, p->pid, p->status);
+    if (k_setup_path(p->comm)) k_say("setup path: %.16s[%d] ended after %.1f s, %s %d", p->comm, p->pid, (double)(k_now() - p->started) / 1e9, p->status & 127 ? "signal" : "status", p->status & 127 ? p->status & 127 : p->status >> 8 & 255);
     if (p->fresh) short_life(p);
     lock(&k_tasks);
     p->zombie = true;

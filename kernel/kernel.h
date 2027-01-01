@@ -256,6 +256,13 @@ void k_stat_file(k_file *f, struct l_stat *s);
 
 /* ---- processes ---- */
 typedef struct { uint64_t handler, flags, restorer, mask; } k_action;
+extern k_lock k_acts;                       /* every read and change of a process's signal actions (proc.c) */
+void k_action_get(k_process *p, int sig, k_action *out);
+void k_action_set(k_process *p, int sig, const k_action *in, k_action *old);
+bool k_runnable(k_process *p, uint64_t at);  /* does p have code at at, runnable by the host? (else on the iPhone a jump there ends the app) */
+extern _Atomic uint64_t k_bad_jumps;         /* jumps Harbor itself would have made to where no code is, ended as SIGSEGV instead */
+bool k_port_runnable(uint64_t at);           /* the host can run at at */
+bool k_setup_path(const char *name);        /* SceneBoard or the startup guide (their start and end are always said) */
 #define FDS 32768
 struct k_process {
     int pid, ppid, pgid, sid;

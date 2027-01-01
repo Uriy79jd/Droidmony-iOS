@@ -93,6 +93,12 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
             char w[200]; int n = snprintf(w, sizeof w, "kernel: iPhone: iOS would end the whole app here (CODESIGNING, invalid page): %s[%d] runs at %#llx, code whose rights were taken away\n", t->proc->comm, t->proc->pid, (unsigned long long)PC(uc));
             k_out(3, w, (size_t)n);
         }
+        /* a jump to where nothing runs (the processor faults at the address it jumped to): on the iPhone iOS ends the whole app for it
+         * (build 18: CODESIGNING at 0), here it is the program's SIGSEGV. Said, so that Linux boots show what the phone would not survive. */
+        if ((uint64_t)PC(uc) == (uint64_t)si->si_addr && sig == SIGSEGV && atomic_fetch_add(&k_ios_ends, 1) < 8) {
+            char w[240]; int n = snprintf(w, sizeof w, "kernel: iPhone: iOS would end the whole app here (CODESIGNING, a jump to no code): %s[%d/%d] jumped to %#llx from %#llx\n", t->proc->comm, t->proc->pid, t->tid, (unsigned long long)PC(uc), (unsigned long long)X(uc, 30));
+            k_out(3, w, (size_t)n);
+        }
 #endif
         divert(t, uc);
         return;

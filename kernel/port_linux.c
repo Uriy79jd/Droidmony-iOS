@@ -78,6 +78,10 @@ const char *k_port_describe(uint64_t at) {          /* the host's line of /proc/
  * HARBOR_OLD_CODE_PLACING=1: as build 15 did it, to show what happened. */
 bool k_host_same_code(void *at, size_t len, int fd, off_t off);
 bool k_host_any_code(void *at, size_t len);
+bool k_host_code_gone(uint64_t at);
+bool k_port_runnable(uint64_t at) {                 /* as the iPhone: a place whose code lost its rights is not (HARBOR_IOS_CODE=1); the rest is in mem's list */
+    return !k_host_code_gone(at);
+}
 bool k_port_code_stays(void) {
     const char *k = getenv("HARBOR_KEEP_CODE"), *i = getenv("HARBOR_IOS_CODE");
     return k ? *k == '1' : i && *i == '1';

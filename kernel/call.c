@@ -54,7 +54,7 @@ static int64_t prctl_call(k_thread *t, const uint64_t *a) {
     case 1: p->parent_dies = (int)a[1]; return 0;
     case 2: *(int *)a[1] = p->parent_dies; return 0;
     case 3: return 1;
-    case 15: { char n[16] = { 0 }; for (int i = 0; i < 15 && (n[i] = ((char *)a[1])[i]); i++) { } memcpy(t->name, n, 16); if (t->tid == p->pid) memcpy(p->comm, n, 16); return 0; }
+    case 15: { char n[16] = { 0 }; for (int i = 0; i < 15 && (n[i] = ((char *)a[1])[i]); i++) { } memcpy(t->name, n, 16); if (t->tid == p->pid) { if (k_setup_path(n) && !k_setup_path(p->comm)) k_say("setup path: %.16s[%d] started (a copy of %.16s, uid %u)", n, p->pid, p->born, p->uid); memcpy(p->comm, n, 16); } return 0; }
     case 16: memcpy((void *)a[1], t->name, 16); return 0;
     case 23: return a[1] <= 40 ? 1 : -L_EINVAL;
     case 21: case 39: case 7: case 27: case 37: return 0;
@@ -161,9 +161,10 @@ static int64_t misc(uint64_t nr, const uint64_t *a, k_thread *t) {
     case 133: t->saved_mask = t->blocked, t->has_saved_mask = true, t->blocked = *(uint64_t *)a[0] & ~NEVER_BLOCKED; while (!(r = k_sleep(0))) { } return -L_EINTR;
     case 134: {
         if (a[0] < 1 || a[0] > 64) return -L_EINVAL;
-        k_action n; if (a[1]) n = *(k_action *)a[1];
-        if (a[2]) *(k_action *)a[2] = p->act[a[0]];
-        if (a[1]) { if (a[0] == 9 || a[0] == 19) return -L_EINVAL; p->act[a[0]] = n; }
+        k_action n, o; if (a[1]) n = *(k_action *)a[1];
+        if (a[1] && (a[0] == 9 || a[0] == 19)) return -L_EINVAL;
+        k_action_set(p, (int)a[0], a[1] ? &n : NULL, &o);
+        if (a[2]) *(k_action *)a[2] = o;
         return 0;
     }
     case 135: {

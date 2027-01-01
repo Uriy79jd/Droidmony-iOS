@@ -101,7 +101,9 @@ static void keep(const char *s, size_t n) {
  * again, and the system's own restarts and critical faults, each cut to 300 characters. */
 static bool worth_keeping(const char *s, size_t n) {
     static const char *const marks[] = { " kernel: gpu: ", " kernel: camera: ", " ended by signal ", ": no place for ", "cannot place ", " is taken", " asked to restart",
-                                         "ServiceCrash", "ProcessCriticalProcessFault", "bootfail only", "brought by the app", " kernel: code at " };
+                                         "ServiceCrash", "ProcessCriticalProcessFault", "bootfail only", "brought by the app", " kernel: code at ",
+                                         /* build 19: the way to the setup screen, milestones as they are set, jumps Harbor stopped, load timeouts */
+                                         "setup path: ", " kernel: fault: ", "key: bootevent.", "SystemSetParameter name bootevent.", "is not code of the program", "returns from a signal to", "load timeout" };
     for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (memmem(s, n, marks[i], strlen(marks[i]))) return true;
     return false;
 }
@@ -273,20 +275,26 @@ static NSString *device(void) {
 }
 /* What the log says about the start: services init started, the last one, milestones (bootevent.*, 19 on a Pura), and services that ended badly. */
 static NSString *boot_progress(NSArray<NSString *> *lines) {
-    NSMutableOrderedSet *events = [NSMutableOrderedSet new]; NSMutableArray *crashed = [NSMutableArray new];
+    NSMutableOrderedSet *events = [NSMutableOrderedSet new]; NSMutableArray *crashed = [NSMutableArray new]; NSMutableOrderedSet *setup = [NSMutableOrderedSet new];
     NSString *last = nil; int started = 0;
-    NSRegularExpression *ev = [NSRegularExpression regularExpressionWithPattern:@"(bootevent\\.[A-Za-z0-9_.]+)" options:0 error:nil];
+    /* only a milestone that was set (init's param service "key: bootevent.x", a program's "SystemSetParameter name bootevent.x", HUKS' "set
+     * bootevent.x true"): build 18 counted init's list of the ones it waits for ("bootfail ServiceLaunch name: bootevent.x"), 17 of them at 3 s */
+    NSRegularExpression *ev = [NSRegularExpression regularExpressionWithPattern:@"(?:key: |SystemSetParameter name |set )(bootevent\\.[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*)" options:0 error:nil];
     NSRegularExpression *sv = [NSRegularExpression regularExpressionWithPattern:@"[Ss]tart(?:ing)? service ([A-Za-z0-9_.@-]+)|[Ss]ervice ([A-Za-z0-9_.@-]+)\\(pid \\d+\\) start" options:0 error:nil];
     for (NSString *l in lines) {
         NSTextCheckingResult *m = [sv firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
         if (m) { NSRange r = [m rangeAtIndex:1].location != NSNotFound ? [m rangeAtIndex:1] : [m rangeAtIndex:2]; if (r.location != NSNotFound) last = [l substringWithRange:r], started++; }
-        if ([l containsString:@"bootevent."] && ([l containsString:@"true"] || [l containsString:@"ready"])) for (NSTextCheckingResult *e in [ev matchesInString:l options:0 range:NSMakeRange(0, l.length)]) [events addObject:[l substringWithRange:e.range]];
+        if ([l containsString:@"bootevent."]) for (NSTextCheckingResult *e in [ev matchesInString:l options:0 range:NSMakeRange(0, l.length)]) [events addObject:[l substringWithRange:[e rangeAtIndex:1]]];
+        if ([l containsString:@"setup path: "]) [setup addObject:[l substringFromIndex:[l rangeOfString:@"setup path: "].location + 12]];
         if ([l containsString:@"exit with signal"] || [l containsString:@" ended by "] || ([l containsString:@" ended, status"] && ![l containsString:@"status 0"]) || [l containsString:@"crash"])
             [crashed addObject:l.length > 300 ? [l substringToIndex:300] : l];
     }
     if (crashed.count > 200) [crashed removeObjectsInRange:NSMakeRange(100, crashed.count - 200)];
-    return [NSString stringWithFormat:@"Boot progress: %d service starts seen, the last: %@; %lu of 19 milestones (bootevent.*): %@\n\nCrashed services (signal, status)\n%@\n",
-            started, last ?: @"none yet", (unsigned long)events.count, [events.array componentsJoinedByString:@", "], crashed.count ? [crashed componentsJoinedByString:@"\n"] : @"none seen"];
+    NSMutableArray *way = [setup.array mutableCopy];
+    if (way.count > 40) [way removeObjectsInRange:NSMakeRange(20, way.count - 40)];
+    return [NSString stringWithFormat:@"Boot progress: %d service starts seen, the last: %@; %lu of 19 milestones set (bootevent.*): %@\n\nOn the way to the setup screen (SceneBoard, startup guide)\n%@\n\nCrashed services (signal, status)\n%@\n",
+            started, last ?: @"none yet", (unsigned long)events.count, [events.array componentsJoinedByString:@", "], way.count ? [way componentsJoinedByString:@"\n"] : @"not started",
+            crashed.count ? [crashed componentsJoinedByString:@"\n"] : @"none seen"];
 }
 /* The graphics: what the build carries, and what the graphics driver said. */
 static NSString *gpu_status(NSString *kept) {
@@ -310,11 +318,18 @@ static NSString *report(const record *r, bool all) {
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
     NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
     NSMutableString *s = [NSMutableString stringWithFormat:@"Harbor for iPhone report (Droidmony: HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), screen_line(), droidmony_install_status(), r == now ? @"This run" : @"The run before",
-                          r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress(lines), gpu_status(kept), notes_of(r)];
+                          r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress([lines arrayByAddingObjectsFromArray:[kept componentsSeparatedByString:@"\n"]]), gpu_status(kept), notes_of(r)];
     [s appendFormat:@"\nThis run's first steps\n%s", early_stages()];
     if (*early_before()) [s appendFormat:@"\nHow the run before began and ended\n%s", early_before()];
     const record *prev = r == now ? before : r;
     if (prev) [s appendFormat:@"\nHow the run before ended\n%@Its last log lines:\n%@", ending(prev), last_lines(text_of(prev), 40)];
+    /* build 18's report came 3 s into the next run: of the run that had crashed it had only the last 40 lines. Now its progress and what Harbor
+     * said in it, from its own start. */
+    if (prev && prev != r) {
+        NSString *pk = [[NSString alloc] initWithBytes:prev->kept length:MIN(prev->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
+        NSArray *pl = [[text_of(prev) componentsSeparatedByString:@"\n"] arrayByAddingObjectsFromArray:[pk componentsSeparatedByString:@"\n"]];
+        [s appendFormat:@"\nThe run before: %@\nWhat Harbor said in the run before (from its start)\n%@\n", boot_progress(pl), pk.length > 150000 ? [[pk substringToIndex:150000] stringByAppendingString:@"\n...\n"] : pk];
+    }
     [s appendFormat:@"\nWhat iOS recorded about earlier ends of the app (MetricKit, for LiveContainer's process: also LiveContainer's own)\n%@", ios_record()];
     [s appendFormat:@"\nPrograms of the firmware that could not be rewrapped for iOS\n%@", convert_report()];
     if (all) {

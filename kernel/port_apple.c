@@ -305,6 +305,11 @@ static void probe(void) {
     if (!r[11]) vm_deallocate(ME, a, N);
     k_say("memory rules: %d %d %d(%d) %d %d %d %d %d %d %d %d %d", r[0], r[1], r[2], first, r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
 }
+/* Can the app run at at? Code of a pack placed there, with its rights. */
+bool k_port_runnable(uint64_t at) {
+    vm_address_t a = (vm_address_t)at; vm_size_t size = 0; vm_region_basic_info_data_64_t i; mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o = MACH_PORT_NULL;
+    return !vm_region_64(ME, &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&i, &c, &o) && a <= at && (i.protection & VM_PROT_EXECUTE);
+}
 bool k_port_old_placing(void) { return false; }
 bool k_port_code_stays(void) { return !TARGET_OS_OSX; }
 bool k_port_code(uint64_t at, int pack, uint64_t off, uint64_t len) { return same_code(at, packs[pack] + off, len) || share(at, packs[pack] + off, len, FALSE); }
