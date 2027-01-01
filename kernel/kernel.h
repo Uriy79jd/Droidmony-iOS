@@ -241,6 +241,7 @@ int64_t k_names_enter(int fd);               /* setns */
 extern k_names k_first_names;
 const k_program *k_program_at(const char *path);
 bool k_files_init(const char *system, const char *root);
+bool k_files_bring(const char *path, const char *host);
 int64_t k_open(const char *path, uint32_t flags, uint32_t mode, k_file **out);      /* for ourselves: a full path */
 int64_t k_name_call(uint64_t nr, const uint64_t *a, bool *mine);
 int64_t k_proc_open(const char *path, uint32_t flags, k_file **out);                /* what is below /proc and /sys; -L_ENOENT */

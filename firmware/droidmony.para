@@ -26,3 +26,30 @@ persist.sys.graphic.GpuApitype = 0
 # Logs as text rather than as numbers of format strings (HiLogPrintDictNew): the log the kernel shows (HARBOR_VERBOSE) and the Copy Report can
 # then be read without HUAWEI's dictionaries.
 persist.sys.hilog.binary.on = false
+
+# HarmonyOS on an iPhone starts its apps more slowly than a Pura does: all programs share one app's addresses, and every app that appspawn
+# copies has its memory put aside and back (Harbor). Build 17 on the phone: foundation asked appspawn for SceneBoard, appspawn's child set up
+# its sandbox for up to 2 s, foundation stopped waiting after 2 s (persist.appspawn.reqMgr.timeout, the stock 2 s; libappspawn_client takes
+# any number above 2, in seconds), closed the connection, and appspawn killed the child (SIGKILL, "Kill process" in OnClose): nine SceneBoards
+# in 70 s; the one that got through was then declared frozen ("MainAbility load timeout", LIFECYCLE_HALF_TIMEOUT) and dumped. So foundation
+# waits up to 20 s for appspawn, and every lifecycle time limit of the ability manager (load, foreground, background...: timeout_unit_time of
+# ams_service_config.json times this ratio, libapp_util AppUtils::GetTimeoutUnitTimeRatio, stock 1) is ten times the stock one.
+persist.appspawn.reqMgr.timeout = 20
+persist.sys.abilityms.timeout_unit_time_ratio = 10
+
+# No prelinking (HUAWEI's dlprelink: appspawn records the relocations of some 500 libraries once, /sys_prod/etc/appspawn/appspawn_prelink_dso_list,
+# and replays them; sys_prod's hw_defaults.para switches it on). Here the record fails (libgralloc_priv.z.so wants a symbol of HUAWEI's graphics
+# driver, which Harbor's own allocator does not have), and every appspawn whose record failed in itself crashed soon after in the web engine:
+# on the phone (build 17) appspawn 30 and 1758, each within 2 s of "prelinker record failed"; on Linux (boot17F) appspawn 32 with a relocated
+# value where libarkweb_engine.so's file and relocations have a plain 8 (its vtable at 0xc4c9d68: 8 + where it was loaded). appspawn is
+# critical (4 crashes in 240 s restart the whole system); SceneBoard 1437 of build 17, a child of the first, was left hanging (inferred link).
+# Off, the record is gone (Linux boot 18A: no "prelinker record failed"), but the web engine crash was not (next).
+const.startup.prelink.enable = false
+
+# No web engine loaded by appspawn itself ahead of its apps (stock true, system/variant/phone hw_defaults.para; libappspawn_ace -> libarkweb_utils
+# dlopens libarkweb_engine.so in appspawn, which every app then shares). With prelinking off the crash stayed (Linux boot 18A: appspawn 32 and
+# 2832 each ended by SIGSEGV at address 0 in libarkweb_engine.so+0x69a55f0, in its constructors, called from the dynamic loader under
+# libarkweb_utils; foundation then waited 32 s to start com.huawei.hmos.location). The engine comes from ArkWebCore.hap with a shared relocation
+# file (LoadWithRelroFile) made where another process had it (inferred cause). An app that shows a web page loads the engine itself, in its own
+# process: if it crashes there, only that app ends, not appspawn, which is critical.
+const.startup.appspawn.preload.arkwebEngine = false

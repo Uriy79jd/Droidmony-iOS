@@ -12,6 +12,8 @@ typedef void (*harbor_output)(void *user, int fd, const char *text, size_t lengt
 
 /* system: the folder made by convert/pack.py. root: a folder of the app, where everything a program writes ends up. */
 bool harbor_init(const char *system, const char *root, harbor_output out, void *user, char *why, size_t room);
+/* After harbor_init, before HarmonyOS starts: the app's own copy of a file of the system (path: its name in HarmonyOS) stands in for it. */
+bool harbor_bring(const char *path, const char *host_file);
 /* The host's loaded images into the file HARBOR_IMAGES names, when there are others than last time (the app calls it every second). */
 void harbor_note_images(void);
 /* Called by Harbor's fault handler when the host itself (not a program of the system) faults, before the run ends: the app writes it down. */

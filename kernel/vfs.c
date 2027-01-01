@@ -20,7 +20,7 @@ int k_data_file = -1;
 #define NAME 1024
 
 /* ---- the system as delivered ---- */
-typedef struct node { char *path, *link; k_program *prog; k_inside *inside; int64_t size; uint32_t mode; char kind, told; struct node *next, *child, *sibling; } node;
+typedef struct node { char *path, *link, *host; k_program *prog; k_inside *inside; int64_t size; uint32_t mode; char kind, told; struct node *next, *child, *sibling; } node;   /* host: a file the app brings in its place */
 static node *table[16384];
 static uint32_t hash(const char *s, size_t n) { uint32_t h = 2166136261u; while (n--) h = (h ^ (uint8_t)*s++) * 16777619; return h % LEN(table); }
 static node *find_n(const char *p, size_t n) {
@@ -580,7 +580,8 @@ static int64_t open_place(k_place *p, uint32_t flags, uint32_t mode, k_file **ou
         if (type == 0020000) return k_dev_open(p->real, flags, out);
         if (p->stock) {
             if (flags & 3) return -L_EROFS;
-            snprintf(h, sizeof h, "%s/files%s", k_system, p->real);
+            if (p->stock->host) snprintf(h, sizeof h, "%s", p->stock->host);
+            else snprintf(h, sizeof h, "%s/files%s", k_system, p->real);
         } else { host_path(p->real, h); if (p->ro && (flags & 3)) return -L_EROFS; }
         int want = host_flags(flags & ~(uint32_t)(O_L_CREAT | O_L_EXCL));
         if (!p->stock && (want & 3) == O_WRONLY) want = (want & ~O_WRONLY) | O_RDWR;       /* mapping needs reading */
@@ -1188,6 +1189,21 @@ bool k_files_init(const char *system, const char *root) {
     static const char *const gone[] = { "/.mounts", "/dev", "/mnt", "/run", "/tmp", "/storage", "/config", "/var" };
     for (size_t i = 0; i < LEN(gone); i++) { snprintf(p, sizeof p, "%s%s", k_root, gone[i]); clear(p); }
     return find("/system/bin/init") != NULL;
+}
+
+/* A file of the system as delivered that the app brings itself, newer than the one laid out when HarmonyOS was installed (build 18: Harbor's
+ * settings, firmware/droidmony.para, which the installer copied once; an update of the app could not change them without installing again).
+ * path: its name in HarmonyOS; host: the app's file. Only plain files of the system; before HarmonyOS starts. */
+bool k_files_bring(const char *path, const char *host) {
+    struct stat s;
+    if (!path || *path != '/' || !fixed_part(path) || stat(host, &s) || !S_ISREG(s.st_mode)) return false;
+    node *x = find(path);
+    if (x && (x->kind == 'D' || x->kind == 'L' || x->prog || x->inside)) return false;
+    if (!x) x = put(path, 'F');
+    x->kind = 'F', x->size = (int64_t)s.st_size, x->mode = x->mode ? x->mode : 0644;
+    free(x->host); x->host = strdup(host);
+    k_say("brought by the app: %s (%lld bytes)", path, (long long)s.st_size);
+    return true;
 }
 
 /* Whether everything arrived whole: a copy of the app that was cut short has holes, which read as zeroes, and its programs would crash without a

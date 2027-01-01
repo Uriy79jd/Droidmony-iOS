@@ -157,6 +157,15 @@ int main(int argc, char **argv) {
     if (argc > 5 && !strcmp(argv[3], "-t")) seconds = atoi(argv[4]), i = 5;
     if (argc <= i) { fprintf(stderr, "run SYSTEM ROOT [-t seconds] PROGRAM [ARGUMENTS] | boot\n"); return 2; }
     if (!harbor_init(argv[1], argv[2], out, NULL, why, sizeof why)) { fprintf(stderr, "%s\n", why); return 1; }
+    /* HARBOR_BRING=PATH=FILE[:PATH=FILE...]: the app's own copies of files of the system, as app/main.m brings droidmony.para */
+    if (getenv("HARBOR_BRING")) {
+        char *all = strdup(getenv("HARBOR_BRING")), *save = NULL;
+        for (char *one = strtok_r(all, ":", &save); one; one = strtok_r(NULL, ":", &save)) {
+            char *eq = strchr(one, '=');
+            if (eq) { *eq = 0; if (!harbor_bring(one, eq + 1)) fprintf(stderr, "not brought: %s\n", one); }
+        }
+        free(all);
+    }
     if (getenv("HARBOR_SOUND")) harbor_sound(sound_switch), harbor_vibrator(vibrate);
     static const harbor_movie_maker maker = { grey_begin, grey_picture, grey_end };
     if (getenv("HARBOR_CAMERA")) harbor_movies(&maker);

@@ -543,6 +543,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         k_journal("fill", at, want, prot, "%s off %#llx (copied in)", anon ? "anon" : f->path ? f->path : "?", (unsigned long long)off);
         return (int64_t)at;
     }
+    bool kept_place = false;        /* a place of code kept (take_kept): that part of that program is there already, runnable as it was signed */
     if (fixed) {
         if ((flags & L_MAP_FIXED_NOREPLACE) && owned(m, base, len)) return -L_EEXIST;
         if (!wholly_owned(m, base, len)) {
@@ -564,6 +565,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             const k_program *g = f->p; uint64_t o = off;
             if (f->inside) { const k_inside *i = k_inside_at(f, off); g = i ? i->prog : NULL; o = i ? off - INSIDE - i->at : 0; }
             if (g) base = take_kept(g, o, len);
+            kept_place = base != 0;
         }
         if (!base && at && at % PAGE == 0) base = (uint64_t)k_port_reserve(at, len);
         if (!base && len == ROOM) base = room();
@@ -592,7 +594,10 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             if (!i) { if (!fixed) munmap((void *)base, len); return -L_EINVAL; }
             g = i->prog, r.off = off -= INSIDE + i->at;
         }
-        if (!place_program(g, base, len, off, prot, fixed && has_code(m, g, base, off, MIN(len, g->code_size > off ? g->code_size - off : 0)))) e = -L_ENOMEM;
+        /* Where the code is there already it is not looked at again: each look asks the host about every piece of it, twice (vm_region_recurse_64,
+         * same_code in port_apple.c), and with some 19,000 places of code kept that was what appspawn and hilogd did most on the phone (build 17's
+         * report: 39% of what each did while something moved). */
+        if (!place_program(g, base, len, off, prot, kept_place || (fixed && has_code(m, g, base, off, MIN(len, g->code_size > off ? g->code_size - off : 0))))) e = -L_ENOMEM;
         r.name = strdup(g->path), r.shared = false, r.obj = g;
         /* listed as code only where it is the pack's: a copy (a place made for 4 KiB pages, or writable) is memory like any other, and asking
          * to run it is refused like any other (k_mprotect) */
@@ -733,9 +738,10 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
 
 int64_t k_load(k_memory *m, const k_program *g) {
     uint64_t at = take_kept(g, 0, g->span);
+    bool kept_place = at != 0;
     if (!at) at = (uint64_t)k_port_reserve(0, g->span);
     if (!at) return -L_ENOMEM;
-    if (!place_program(g, at, g->span, 0, PROT_READ, false) ||
+    if (!place_program(g, at, g->span, 0, PROT_READ, kept_place) ||
         (g->span > g->code_size && mprotect((void *)(at + g->code_size), g->span - g->code_size, PROT_READ | PROT_WRITE))) {
         k_region r = { .at = at, .len = g->span, .prot = 5, .obj = (void *)g };
         gone(&r, at, at + g->span);

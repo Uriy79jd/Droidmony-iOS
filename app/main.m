@@ -40,12 +40,12 @@ void metrics_journals(NSArray<NSString *> *files);              /* metrics.m: th
 #endif
 
 /* ---- the log: a ring in a mapped file, so that it is still there when the app has crashed ---- */
-enum { RING = 6 << 20, NOTES = 256 << 10, KEPT = 48 << 10, BEATS = 40 };
+enum { RING = 6 << 20, NOTES = 256 << 10, KEPT = 256 << 10, BEATS = 40 };
 /* Every second, how the run stands: when iOS ends the app from outside (its memory limit, a watchdog, code signing: SIGKILL, which no handler
  * sees), the last of these say how it stood just before; the next start shows them. */
 typedef struct { float t; uint32_t used, allowed, programs, threads, writable; } beat;     /* seconds since the run began; MB; MB; ...; MB */
 typedef struct {
-    char mark[8];                           /* "harbor3" */
+    char mark[8];                           /* "harbor4" (build 18: more kept) */
     _Atomic uint64_t written;
     _Atomic int state;                      /* 0 not started, 1 running, 2 in the background, 3 ended as it should */
     _Atomic uint32_t beat_n; beat beats[BEATS];
@@ -96,7 +96,21 @@ static void keep(const char *s, size_t n) {
     if (at + n <= KEPT) memcpy(now->kept + at, s, n), now->kept_n = at + (uint32_t)n;
     os_unfair_lock_unlock(&log_lock);
 }
-static void output(void *user, int fd, const char *s, size_t n) { add(s, n); if (n < 400 && (memmem(s, n, " kernel: gpu: ", 14) || memmem(s, n, " kernel: camera: ", 17))) keep(s, n); }
+/* Kept from the start on, as the ring loses it within half a minute (build 17: the log of a 75 s run began 23 s in, and with it went why
+ * appspawn ended twice): the graphics, and every end of a program by a signal, every process that could not get memory or its code placed
+ * again, and the system's own restarts and critical faults, each cut to 300 characters. */
+static bool worth_keeping(const char *s, size_t n) {
+    static const char *const marks[] = { " kernel: gpu: ", " kernel: camera: ", " ended by signal ", ": no place for ", "cannot place ", " is taken", " asked to restart",
+                                         "ServiceCrash", "ProcessCriticalProcessFault", "bootfail only", "brought by the app", " kernel: code at " };
+    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (memmem(s, n, marks[i], strlen(marks[i]))) return true;
+    return false;
+}
+static void output(void *user, int fd, const char *s, size_t n) {
+    add(s, n);
+    if (!worth_keeping(s, n)) return;
+    if (n < 300) { keep(s, n); return; }
+    char b[302]; memcpy(b, s, 300); b[300] = '\n'; keep(b, 301);
+}
 static void say(NSString *s) { const char *t = [[NSString stringWithFormat:@"[%.1f] %@\n", CFAbsoluteTimeGetCurrent() - began, s] UTF8String]; add(t, strlen(t)), keep(t, strlen(t)); }
 
 static NSString *folder(void) { return NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)[0]; }
@@ -107,8 +121,8 @@ static record *map(NSString *path, bool make) {
     if (fd < 0 || (make && ftruncate(fd, sizeof(record))) || fstat(fd, &s) || s.st_size != sizeof(record)) { if (fd >= 0) close(fd); return NULL; }
     record *r = mmap(NULL, sizeof *r, make ? PROT_READ | PROT_WRITE : PROT_READ, make ? MAP_SHARED : MAP_PRIVATE, fd, 0);
     close(fd);
-    if (r == MAP_FAILED || (!make && memcmp(r->mark, "harbor3", 8))) return NULL;
-    if (make) memcpy(r->mark, "harbor3", 8);
+    if (r == MAP_FAILED || (!make && memcmp(r->mark, "harbor4", 8))) return NULL;
+    if (make) memcpy(r->mark, "harbor4", 8);
     return r;
 }
 
@@ -304,6 +318,7 @@ static NSString *report(const record *r, bool all) {
     [s appendFormat:@"\nWhat iOS recorded about earlier ends of the app (MetricKit, for LiveContainer's process: also LiveContainer's own)\n%@", ios_record()];
     [s appendFormat:@"\nPrograms of the firmware that could not be rewrapped for iOS\n%@", convert_report()];
     if (all) {
+        [s appendFormat:@"\nWhat Harbor said (kept from the start: its own lines, the graphics, programs ended by a signal, memory it could not give)\n%@\n", kept];
         NSString *log = tidy(t);
         NSUInteger room = REPORT_MOST > s.length + 4000 ? REPORT_MOST - s.length - 4000 : 100000;
         [s appendFormat:@"\nLog\n%@", middle_cut(log, room)];
@@ -763,6 +778,9 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
         if (!programs) { [self cannot:@"load HarmonyOS' programs" why:(problem ?: @"?").UTF8String]; return; }
         setenv("HARBOR_FRAMEWORKS", programs.fileSystemRepresentation, 1);      /* kernel/port_apple.c: the packs, when not beside the data */
         if (!harbor_init(system.fileSystemRepresentation, root.fileSystemRepresentation, output, NULL, why, sizeof why)) { [self cannot:@"start" why:why]; return; }
+        /* Harbor's settings for HarmonyOS as this build has them (firmware/droidmony.para), also where HarmonyOS was installed by an older one */
+        NSString *para = [droidmony_bundle_path() stringByAppendingPathComponent:@"install/droidmony.para"];
+        if (!harbor_bring("/system/etc/param/ohos_const/droidmony.para", para.fileSystemRepresentation)) say(@"harbor: this build's droidmony.para could not be brought in: HarmonyOS keeps the one it was installed with");
         now->booted_at = CFAbsoluteTimeGetCurrent();
         film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
         /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */
@@ -799,8 +817,9 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     /* A screen that has stayed black: the button comes back. */
     if (copyButton.hidden && CFAbsoluteTimeGetCurrent() - last_picture > 75) copyButton.hidden = NO, copyButton.alpha = 1;
     double quiet = CFAbsoluteTimeGetCurrent() - last_picture;
-    bool show = !splash && now->state == 1 && pictures > 0 && last_lit == 0 && quiet > 20;
-    if (show) waiting.text = [NSString stringWithFormat:@"HarmonyOS is running (%d programs), but has not drawn its screen for %.0f s.\nCopy Report tells what it is waiting for.", harbor_running(), quiet];
+    bool show = !splash && now->state == 1 && pictures > 0 && last_lit == 0 && quiet > 60;
+    /* Only a note: nothing is stopped or given up. On the iPhone HarmonyOS may need minutes between its boot animation and its first screen. */
+    if (show) waiting.text = [NSString stringWithFormat:@"HarmonyOS is still starting (%d programs): nothing new on its screen for %.0f s.\nLeave it running; on an iPhone this can take several minutes. Copy Report tells what it is doing.", harbor_running(), quiet];
     if (waiting.hidden == show) waiting.hidden = !show;
     if (now->state && ++seconds % 5 == 0) {
         bool whole = seconds % 10 == 0; int at = busy_at;

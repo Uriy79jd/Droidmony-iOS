@@ -122,6 +122,8 @@ void droidmony_identity(const char *system) {
     free(c), free(d);
 }
 
+bool harbor_bring(const char *path, const char *host_file) { return k_files_bring(path, host_file); }
+
 bool harbor_init(const char *system, const char *root, harbor_output o, void *user, char *why, size_t room) {
     out = o, out_user = user;
     const char *v = getenv("HARBOR_VERBOSE");
