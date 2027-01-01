@@ -215,7 +215,7 @@ void k_msh_got(void *sock, const void *data, size_t n, k_file **files, int nfile
         r.type = D_HELLO, r.w = sw, r.h = sh, r.hz = shz, r.dpi = getenv("HARBOR_DPI") ? atoi(getenv("HARBOR_DPI")) : 460;      /* the iPhone's density (app/main.m sets it) */
         lock(&l); bool first = !first_display; if (first) first_display = k_now(); c->display = true; unlock(&l);
         if (first) { beat.fn = tick; k_timer_set(&beat, k_now() + 33000000); }
-        k_say("msh: the display driver is here: %dx%d at %d Hz", sw, sh, shz);
+        k_say("msh: the display driver is here: screen for HarmonyOS %dx%d at %d Hz, %d dpi", sw, sh, shz, r.dpi);
         answer(sock, &r, HEAD, NULL);
         break;
     }

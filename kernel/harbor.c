@@ -129,6 +129,7 @@ bool harbor_init(const char *system, const char *root, harbor_output o, void *us
     const char *v = getenv("HARBOR_VERBOSE");
     k_verbose = v ? atoi(v) : 0;
     k_trace_name = getenv("HARBOR_WATCH");
+    k_host_zone_start();                    /* Harbor's own stacks, before any program has an address (kernel/host.c) */
     struct rlimit l;
     if (!getrlimit(RLIMIT_NOFILE, &l)) { l.rlim_cur = MIN(l.rlim_max, 10240); setrlimit(RLIMIT_NOFILE, &l); }
     mkdir(root, 0700);
@@ -404,6 +405,10 @@ void harbor_battery(int percent, bool charging, bool plugged) {
     snprintf(b, sizeof b, "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_HEALTH=Good\nPOWER_SUPPLY_PRESENT=1\n"
              "POWER_SUPPLY_TECHNOLOGY=Li-ion\nPOWER_SUPPLY_CAPACITY=%d\nPOWER_SUPPLY_VOLTAGE_NOW=4000000\nPOWER_SUPPLY_TEMP=300\n", st, percent);
     k_proc_set("/sys/class/power_supply/battery/uevent", b);
+    /* and said, as a phone's kernel does at every change (the battery service reads the files again then) */
+    void k_uevent(const char *action, const char *devpath, const char *subsystem, const char *keys);
+    k_uevent("change", "/devices/platform/harbor/power_supply/battery", "power_supply", b);
+    k_uevent("change", "/devices/platform/harbor/power_supply/ac", "power_supply", plugged ? "POWER_SUPPLY_NAME=ac\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=1\n" : "POWER_SUPPLY_NAME=ac\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=0\n");
 }
 
 void harbor_network(const char *which, const char *text) {

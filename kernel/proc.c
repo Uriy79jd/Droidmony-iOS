@@ -457,6 +457,7 @@ static void process_gone(k_process *p);
 void k_first(void) {                        /* where a thread starts, on its own stack */
     k_thread *t = k_self();
     k_process *p = t->proc;
+    k_host_arrived();
     k_enter(t);
     if (t->waits) { int n = k_waits_drop(t); k_say("%s[%d/%d]: ends with %d waits still in queues: taken out", p->comm, p->pid, t->tid, n); }
     k_binder_thread_gone(t);

@@ -149,6 +149,9 @@ bool k_can_doze(const k_thread *t);
 void k_doze(k_thread *t, uint64_t deadline);        /* sleeps, for no reason sometimes; with t->m held, like k_rouse */
 void k_rouse(k_thread *t);
 int k_host_tell(char *text, size_t room);
+bool k_host_zone_has(uint64_t at, uint64_t len);  /* host.c: Harbor's own stacks are there; no program may map, unmap or change it */
+void k_host_zone_start(void);
+void k_host_arrived(void);                          /* a program's thread has just taken up a host thread (k_first)*/
 void k_timer_set(k_timer *t, uint64_t when);        /* 0: off. fn runs on the timer thread */
 void k_timer_drop(k_timer *t);                      /* off, and fn is not running any more */
 
@@ -406,6 +409,8 @@ void k_port_keep(k_thread *t);              /* remembers those */
 void k_port_thread_end(void);
 void *k_port_signal_stack(void);
 void k_port_signal_stack_end(void *s);
+void *k_port_signal_stack_at(void *p, size_t n);
+void k_port_signal_stack_off(void);
 void k_port_set_tls(uint64_t v);
 uint64_t k_port_tls(void);
 void k_port_kick(k_thread *t);              /* interrupts whatever its host thread is doing */

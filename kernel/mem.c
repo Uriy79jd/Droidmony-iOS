@@ -583,6 +583,10 @@ static bool any_code(k_memory *m, uint64_t at, uint64_t len) {     /* does a pro
     return r;
 }
 
+static _Atomic int zone_said;
+static void zone_refused(uint64_t at, uint64_t len) {     /* Harbor's own stacks (host.c): as Linux, for a place the program cannot have */
+    if (atomic_fetch_add(&zone_said, 1) < 8) k_say("%s[%d]: %#llx+%#llx is Harbor's own (its stacks): refused", PROC->comm, PROC->pid, (unsigned long long)at, (unsigned long long)len);
+}
 int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f, uint64_t off) {
     k_memory *m = PROC->mem;
     if (!len) return -L_EINVAL;
@@ -631,6 +635,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         k_journal("fill", at, want, prot, "%s off %#llx (copied in)", anon ? "anon" : f->path ? f->path : "?", (unsigned long long)off);
         return (int64_t)at;
     }
+    if (fixed && k_host_zone_has(base, len)) { zone_refused(base, len); return flags & L_MAP_FIXED_NOREPLACE ? -L_EEXIST : -L_ENOMEM; }
     bool kept_place = false;        /* a place of code kept (take_kept): that part of that program is there already, runnable as it was signed */
     if (fixed) {
         if ((flags & L_MAP_FIXED_NOREPLACE) && owned(m, base, len)) return -L_EEXIST;
@@ -724,6 +729,7 @@ int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len) {
     if (at % PAGE) { uint64_t d = UP(at) - at; if (len <= d) return 0; at += d, len -= d; }
     len = UP(len);
     if (!len) return -L_EINVAL;
+    if (k_host_zone_has(at, len)) { zone_refused(at, len); return -L_EINVAL; }
     k_thread *t = k_self();
     if (t && t->proc->mem == m && on_it(at, len) && !t->late_unmap[1]) { t->late_unmap[0] = at, t->late_unmap[1] = len; return 0; }
     lock(&m->l);
@@ -740,6 +746,7 @@ int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len) {
 int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t p) {
     k_memory *m = PROC->mem;
     uint64_t a = DOWN(at), b = UP(at + len);
+    if (k_host_zone_has(a, b - a)) { zone_refused(a, b - a); return -L_ENOMEM; }
     bool odd = a != at || (at + len) % PAGE;                /* made for smaller pages: what the neighbours on this page need stays allowed */
     int prot = (int)(p & 3);
     int64_t e = 0;
@@ -787,6 +794,7 @@ int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t p) {
 int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64_t to) {
     k_memory *m = PROC->mem;
     k_region r;
+    if ((flags & 2) && k_host_zone_has(to, len)) { zone_refused(to, len); return -L_EINVAL; }
     if ((flags & 3) == 3 && old == len && len && (to % PAGE || len % PAGE) && k_region_find(m, at, &r) && !r.obj && (r.prot & 1)) {
         /* A move onto a place made for 4 KiB pages, inside memory that is already ours: HUAWEI's C library builds its table for checked jumps
          * (CFI shadow) like this, a few 4 KiB pages at a time. The bytes are copied; the pages around keep what they hold. */

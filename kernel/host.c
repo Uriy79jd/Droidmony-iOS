@@ -5,11 +5,13 @@
 #include "kernel.h"
 #include <stdio.h>
 #include <sys/mman.h>
+#include <errno.h>
 
 enum { STACK = 256 << 10, SPARE = 32, STAY = 4 };           /* STAY: so many host threads wait for work however long it takes */
 #define IDLE 3000000000ull
 
-typedef struct k_host { uint64_t sp; pthread_t thread; pthread_cond_t c; k_thread *next; struct k_host *below; void *signal_stack; bool ended; } k_host;
+typedef struct k_host { uint64_t sp; pthread_t thread; pthread_cond_t c; k_thread *next; struct k_host *below; void *block; bool ended, lent;
+                        uint64_t frame[20]; k_thread *on_it; } k_host;
 static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
 static k_thread *ready, **ready_end = &ready;
 static k_host *idle;                                       /* the last one to become idle first: its caches are warm */
@@ -31,6 +33,45 @@ static bool *spare_freed;
 void k_switch(uint64_t *from, uint64_t to);                 /* enter.S */
 void k_first(void);
 
+/* ---- addresses that are the host's alone (build 22) ----
+ * Build 20 (Harbor+0x35670) and build 21 (Harbor+0x35704) on the iPhone: host_main's own x21, saved by k_switch at h->sp + 32 on the host
+ * thread's stack, was 0 when the thread came back to it. Programs and Harbor share one address space, and every stack of Harbor's (the host
+ * threads', their signal stacks, the program threads' kernel stacks) used to come from mmap anywhere: from addresses a program had just
+ * given back (munmap), which the host then reuses first. Anything a program still writes through an old pointer, by itself or through a
+ * call (read() into a freed buffer, a robust futex, clear_child_tid), then lands on Harbor's stacks, where Linux would have given that
+ * program SIGSEGV. So every one of them now comes from ZONE, reserved once at the start: never any program's, never given back, a guard
+ * page below each stack and its signal stack. k_host_zone_has() lets mmap/munmap/mprotect/mremap refuse it to programs.
+ * test/hostguard-test.sh: fails with the build-21 kernel (host thread stacks made where a program's memory had been), passes now. */
+#define ZONE (4ull << 30)
+enum { HSTACK = 128 << 10, HSIG = 64 << 10, HBLOCK = PAGE + HSIG + PAGE + HSTACK, RETIRE = 64 };
+static uint64_t zone_lo, zone_hi, zone_next; static int zone_full_said;
+static pthread_mutex_t zone_m = PTHREAD_MUTEX_INITIALIZER;
+bool k_host_zone_has(uint64_t at, uint64_t len) { uint64_t lo = __atomic_load_n(&zone_lo, __ATOMIC_ACQUIRE); return lo && at < zone_hi && at + len > lo; }
+void k_host_zone_start(void) {
+    pthread_mutex_lock(&zone_m);
+    if (!zone_lo) {
+        void *z = getenv("HARBOR_TEST_OLD_STACKS") ? NULL : k_port_reserve(0, ZONE);     /* (the env: test/hostguard-test.sh, as build 21 did) */
+        if (z) { zone_hi = (uint64_t)z + ZONE, zone_next = (uint64_t)z; __atomic_store_n(&zone_lo, (uint64_t)z, __ATOMIC_RELEASE); k_say("host stacks: %llu MB of addresses at %#llx, no program's", (unsigned long long)(ZONE >> 20), (unsigned long long)(uint64_t)z); }
+        else if (!getenv("HARBOR_TEST_OLD_STACKS")) k_say("host stacks: no place of %llu MB for them: they come from anywhere", (unsigned long long)(ZONE >> 20));
+        else zone_lo = 0;
+    }
+    pthread_mutex_unlock(&zone_m);
+}
+/* len bytes (whole pages) of the zone, no rights yet; else mmap anywhere (as before build 22) */
+static void *zone_take(uint64_t len) {
+    if (!zone_lo && !getenv("HARBOR_TEST_OLD_STACKS")) k_host_zone_start();
+    pthread_mutex_lock(&zone_m);
+    uint64_t at = 0;
+    if (zone_lo && zone_next + len <= zone_hi) at = zone_next, zone_next += len;
+    bool full = zone_lo && !at && !zone_full_said++;
+    pthread_mutex_unlock(&zone_m);
+    if (full) k_say("host stacks: their %llu MB are used up: the next come from anywhere", (unsigned long long)(ZONE >> 20));
+    if (at) return (void *)at;
+    void *s = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return s == MAP_FAILED ? NULL : s;
+}
+static bool rights(void *at, uint64_t len) { return !mprotect(at, len, PROT_READ | PROT_WRITE); }
+
 static void *stack_new(void) {
     pthread_mutex_lock(&m);
     void *s = NULL; bool freed = false;
@@ -44,9 +85,9 @@ static void *stack_new(void) {
 #endif
         return s;
     }
-    s = mmap(NULL, STACK + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (s == MAP_FAILED) return NULL;
-    mprotect(s, PAGE, PROT_NONE);
+    s = zone_take(STACK + PAGE);                /* its first page stays without rights: the guard */
+    if (!s) return NULL;
+    if (!rights((char *)s + PAGE, STACK)) { k_say("host stacks: no rights for a stack at %p: %s", s, strerror(errno)); return NULL; }
     return s;
 }
 static void stack_free(void *s) {
@@ -65,6 +106,51 @@ static void stack_free(void *s) {
     if (spares < spare_room) spare_freed[spares] = give, spare[spares++] = s;
     /* else no memory even for the list: the stack stays where it is, unused, and is never unmapped */
     pthread_mutex_unlock(&m);
+}
+
+/* A host thread's own: [guard][signal stack][guard][stack]. Given again only a while after its thread ended (the thread still stands on it
+ * for a moment after host_main returns; it is detached, so nothing says when it is gone). */
+static struct { void *b; uint64_t when; } retired[RETIRE]; static int n_retired;
+static void *block_new(void) {
+    uint64_t now = k_now();
+    pthread_mutex_lock(&zone_m);
+    void *b = NULL;
+    for (int i = 0; i < n_retired; i++) if (now - retired[i].when > 2000000000ull) { b = retired[i].b; retired[i] = retired[--n_retired]; break; }
+    pthread_mutex_unlock(&zone_m);
+    if (b) return b;
+    if (getenv("HARBOR_TEST_OLD_STACKS")) return NULL;             /* as build 21: pthread's own stack, mmap anywhere */
+    b = zone_take(HBLOCK);
+    if (!b || !rights((char *)b + PAGE, HSIG) || !rights((char *)b + PAGE + HSIG + PAGE, HSTACK)) return NULL;
+    return b;
+}
+static void block_retire(void *b) {
+    pthread_mutex_lock(&zone_m);
+    if (n_retired < RETIRE) retired[n_retired].b = b, retired[n_retired++].when = k_now();
+    pthread_mutex_unlock(&zone_m);           /* else it stays unused, never unmapped */
+}
+
+/* ---- the host thread's registers, saved on its stack by k_switch while a program's thread runs on it ----
+ * Looked at when the program's thread gives it back: changed, they are said (with what was there) and put back, so that the host thread
+ * goes on as it was instead of ending the app (builds 20 and 21: x21 found 0). */
+static _Atomic int frames_said;
+static void host_arrived(k_thread *t) {
+    k_host *h = t->on;
+    if (!h) return;
+    memcpy(h->frame, (const void *)h->sp, sizeof h->frame), h->on_it = t;
+}
+void k_host_arrived(void) { host_arrived(k_self()); }
+static void host_check(k_thread *t, k_host *h) {
+    if (!h->lent || h->on_it != t) {
+        if (atomic_fetch_add(&frames_said, 1) < 16) k_say("host thread %p: %s[%d/%d] goes back to it, but it is %s", (void *)h, t->proc->comm, t->proc->pid, t->tid, !h->lent ? "not lent to anyone" : "lent to another thread");
+        return;
+    }
+    if (!memcmp(h->frame, (const void *)h->sp, sizeof h->frame)) return;
+    const uint64_t *now = (const uint64_t *)h->sp;
+    static const char *const names[20] = { "x29", "x30", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15" };
+    for (int i = 0; i < 20; i++) if (now[i] != h->frame[i] && atomic_fetch_add(&frames_said, 1) < 48)
+        k_say("host thread's saved registers at %#llx changed while %s[%d/%d] ran on it: %s is %#llx, was %#llx (put back)", (unsigned long long)(h->sp + 8 * (uint64_t)i),
+              t->proc->comm, t->proc->pid, t->tid, names[i], (unsigned long long)now[i], (unsigned long long)h->frame[i]);
+    memcpy((void *)h->sp, h->frame, sizeof h->frame);
 }
 
 /* One turn of a program's thread, on this host thread, until it sleeps or ends. */
@@ -89,7 +175,9 @@ static void turn(k_host *h, k_thread *t) {
     k_grade(grade_of(t));
     t->host = h->thread, t->on = h, t->clock = used();
     k_port_thread_begin(t);
+    h->lent = true, h->on_it = NULL;
     k_switch(&h->sp, t->at);
+    h->lent = false, h->on_it = NULL;
     k_port_thread_end();
     if (!h->ended) { pthread_mutex_unlock(&t->m); return; }     /* k_doze locked it; from here on another host thread may have it */
     h->ended = false;
@@ -100,7 +188,7 @@ static void turn(k_host *h, k_thread *t) {
 static void *host_main(void *arg) {
     k_host *h = arg;
     h->thread = pthread_self();
-    h->signal_stack = k_port_signal_stack();
+    void *signals = h->block ? k_port_signal_stack_at((char *)h->block + PAGE, HSIG) : k_port_signal_stack();
     pthread_mutex_lock(&m);
     for (;;) {
         k_thread *t = h->next;
@@ -127,9 +215,11 @@ static void *host_main(void *arg) {
     }
     hosts--;
     pthread_mutex_unlock(&m);
-    k_port_signal_stack_end(h->signal_stack);
+    void *b = h->block;
+    if (b) k_port_signal_stack_off(); else k_port_signal_stack_end(signals);
     pthread_cond_destroy(&h->c);
     free(h);
+    if (b) block_retire(b);
     return NULL;
 }
 
@@ -151,7 +241,8 @@ static void go(k_thread *t) {
     pthread_cond_init(&h->c, NULL);
     pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&a, 128 << 10);
+    if ((h->block = block_new())) pthread_attr_setstack(&a, (char *)h->block + PAGE + HSIG + PAGE, HSTACK);
+    else pthread_attr_setstacksize(&a, 128 << 10);
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INITIATED, 0);
 #endif
@@ -159,6 +250,7 @@ static void go(k_thread *t) {
     int e = pthread_create(&p, &a, host_main, h);
     pthread_attr_destroy(&a);
     if (!e) return;
+    if (h->block) block_retire(h->block);
     free(h);
     pthread_mutex_lock(&m);
     int n = --hosts; bool first = !refused++;
@@ -177,6 +269,7 @@ bool k_host_run(k_thread *t) {
 }
 void k_host_leave(void) {                   /* the thread is over; its stack is given back from the host thread's own */
     k_thread *t = k_self(); k_host *h = t->on;
+    host_check(t, h);
     h->ended = true;
     k_switch(&t->at, h->sp);
     __builtin_unreachable();
@@ -191,7 +284,9 @@ void k_doze(k_thread *t, uint64_t deadline) {
     k_used(t);
     t->dozing = true;
     pthread_mutex_lock(&m); sleeping++; pthread_mutex_unlock(&m);
+    host_check(t, t->on);
     k_switch(&t->at, ((k_host *)t->on)->sp);
+    host_arrived(t);                        /* on whichever host thread took it up (turn set t->on) */
     if (deadline) k_timer_drop(&t->nap);
     pthread_mutex_lock(&t->m);
 }

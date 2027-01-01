@@ -79,6 +79,9 @@ static NSString *screen_line(void) {
                    (long)screen_w, (long)screen_h, screen_w / px_per_pt, screen_h / px_per_pt, DPI, (long)native_w, (long)native_h];
     if (running) s = [s stringByAppendingFormat:@", black bars %d px at the top and %d px at the bottom", bar_top, bar_bottom];
     if (screen_fixed && wanted != running) s = [s stringByAppendingFormat:@" (%@ chosen: from the next start)", mode_name(wanted)];
+    /* build 21: a report copied from the start screen after a crash showed the whole display "with bars" and no bars, which was only this
+     * run's not yet set size; the run that showed HarmonyOS has its own "harbor: Screen:" line in its log */
+    if (!screen_fixed) s = [s stringByAppendingString:@" (HarmonyOS not started in this run: not set yet; the size a run gave HarmonyOS is its own \"harbor: Screen:\" line)"];
     return s;
 }
 
@@ -103,7 +106,9 @@ static bool worth_keeping(const char *s, size_t n) {
     static const char *const marks[] = { " kernel: gpu: ", " kernel: camera: ", " ended by signal ", ": no place for ", "cannot place ", " is taken", " asked to restart",
                                          "ServiceCrash", "ProcessCriticalProcessFault", "bootfail only", "brought by the app", " kernel: code at ",
                                          /* build 19: the way to the setup screen, milestones as they are set, jumps Harbor stopped, load timeouts */
-                                         "setup path: ", " kernel: fault: ", "key: bootevent.", "SystemSetParameter name bootevent.", "is not code of the program", "returns from a signal to", "load timeout" };
+                                         "setup path: ", " kernel: fault: ", "key: bootevent.", "SystemSetParameter name bootevent.", "is not code of the program", "returns from a signal to", "load timeout",
+                                         /* build 22: Harbor's own stacks (kernel/host.c), the screen HarmonyOS was told, forks refused */
+                                         "saved registers", "host stacks", "host thread ", "is Harbor's own", "screen for HarmonyOS", "it cannot be put aside" };
     for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (memmem(s, n, marks[i], strlen(marks[i]))) return true;
     return false;
 }
@@ -424,8 +429,14 @@ DROIDMONY_CLASS(Screen) @interface Screen : UIView
         last_lit = lit;
         if (f.number <= 12 || f.number % 600 == 0) say([NSString stringWithFormat:@"harbor: picture %llu from HarmonyOS, %dx%d, %d of 100 points not black%@", (unsigned long long)f.number, f.width, f.height, lit, self.alive || lit ? @"" : @" (the start animation stays until one is not black)"]);
     }
+    /* Whether HarmonyOS has drawn: looked at closely (every 4th row and column), as its boot animation is a thin logo in the middle of black,
+     * which the 100 points above all miss (builds 19-21: runs that ended before SceneBoard's first white picture never showed the boot
+     * video, Harbor's cover stayed over it). A point counts when one of its colours is above 40 of 255 (no near-black noise). */
     if (f.pixels && !self.alive)
-        for (int y = f.height / 20; y < f.height && !self.alive; y += f.height / 10) for (int x = f.width / 20; x < f.width; x += f.width / 10) if (*(const uint32_t *)((const char *)f.pixels + y * f.stride + x * 4) & 0xFFFFFF) { self.alive = true; break; }
+        for (int y = 0; y < f.height && !self.alive; y += 4) {
+            const uint8_t *row = (const uint8_t *)f.pixels + (size_t)y * (size_t)f.stride;
+            for (int x = 0; x < f.width; x += 4) if (row[x * 4] > 40 || row[x * 4 + 1] > 40 || row[x * 4 + 2] > 40) { self.alive = true; say([NSString stringWithFormat:@"harbor: picture %llu is the first that is not black (at %d,%d)", (unsigned long long)f.number, x, y]); break; }
+        }
     if (f.pixels) {
         bool drawn = [self draw:&f];
         CGImageRef i = NULL;
@@ -534,7 +545,7 @@ DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
 /* ---- the one view controller ---- */
 DROIDMONY_CLASS(Main) @interface Main : UIViewController
 @end
-@implementation Main { Screen *screen; Splash *splash; UITextView *log; UIView *crash; UILabel *installing, *waiting; UIButton *gear, *copyButton, *lastButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
+@implementation Main { Screen *screen; Splash *splash; bool handed; CFAbsoluteTime log_at; UITextView *log; UIView *crash; UILabel *installing, *waiting; UIButton *gear, *copyButton, *lastButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return !(bar_top || bar_bottom); }
 /* Full screen: HarmonyOS' swipes from the edges come first (iOS' need a second swipe). With bars: iOS' own, at once, in the bars. */
@@ -553,11 +564,12 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
     screen = [[Screen alloc] initWithFrame:v.bounds];
     screen.multipleTouchEnabled = YES;
     [v addSubview:screen];
-    splash = [[Splash alloc] initWithFrame:v.bounds];
-    [v addSubview:splash];
+    /* Ren, build 22: no start animation of Harbor's own. From launch until HarmonyOS draws (its boot animation), only the boot log scrolls,
+     * like a console; then the screen is HarmonyOS'. Copy Report stays on it. (splash stays nil: app/start.m's Splash is no longer shown) */
     log = [[UITextView alloc] initWithFrame:v.bounds];
     log.editable = NO, log.selectable = NO, log.userInteractionEnabled = NO;
-    log.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6], log.textColor = [UIColor colorWithWhite:0.85 alpha:1];
+    log.backgroundColor = UIColor.blackColor, log.textColor = [UIColor colorWithWhite:0.85 alpha:1];
+    log.textContainerInset = UIEdgeInsetsMake(8, 6, 80, 6);
     log.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
     [v addSubview:log];
     UIButtonConfiguration *c = UIButtonConfiguration.plainButtonConfiguration;
@@ -793,9 +805,9 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
             say(s);
             /* after an update of the app its copies of the programs are made and signed again (about a minute): on the screen too */
             told = true;
-            dispatch_async(dispatch_get_main_queue(), ^{ [self->splash progress:@"Getting HarmonyOS' programs ready" share:-1 detail:[s stringByAppendingString:@"\nAfter an update of Harbor this takes about a minute, once."]]; });
+            dispatch_async(dispatch_get_main_queue(), ^{ self->installing.hidden = NO, self->installing.text = [@"Getting HarmonyOS' programs ready\n" stringByAppendingString:[s stringByAppendingString:@"\nAfter an update of Harbor this takes about a minute, once."]]; });
         }, &problem);
-        if (told) dispatch_async(dispatch_get_main_queue(), ^{ [self->splash progressDone]; });
+        if (told) dispatch_async(dispatch_get_main_queue(), ^{ self->installing.hidden = YES; });
         if (!programs) { [self cannot:@"load HarmonyOS' programs" why:(problem ?: @"?").UTF8String]; return; }
         setenv("HARBOR_FRAMEWORKS", programs.fileSystemRepresentation, 1);      /* kernel/port_apple.c: the packs, when not beside the data */
         if (!harbor_init(system.fileSystemRepresentation, root.fileSystemRepresentation, output, NULL, why, sizeof why)) { [self cannot:@"start" why:why]; return; }
@@ -829,16 +841,21 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 - (void)frame {
     harbor_beat((uint64_t)(MAX(CACurrentMediaTime() - link.timestamp, 0) * 1e9));
     [screen look];
-    if (!splash || !splash.over || !screen.alive) return;
-    UIView *over = splash; splash = nil;
-    [UIView animateWithDuration:0.5 animations:^{ over.alpha = self->gear.alpha = self->copyButton.alpha = self->lastButton.alpha = 0; } completion:^(BOOL done) { [over removeFromSuperview]; self->gear.hidden = YES; self->copyButton.hidden = YES; self->lastButton.hidden = YES; }];
+    if (!handed && CFAbsoluteTimeGetCurrent() - log_at > 0.2) { log_at = CFAbsoluteTimeGetCurrent(); [self showLog]; }     /* the console, 5 times a second */
+    if (handed || !screen.alive) return;
+    /* HarmonyOS has drawn (its boot animation): the screen is its own now */
+    handed = true;
+    bool keep_log = [NSUserDefaults.standardUserDefaults boolForKey:SHOW_LOG];
+    say(@"harbor: HarmonyOS drew its first picture that is not black: the boot log gives the screen to it");
+    [UIView animateWithDuration:0.5 animations:^{ if (!keep_log) self->log.alpha = 0; self->gear.alpha = self->copyButton.alpha = self->lastButton.alpha = 0; }
+                     completion:^(BOOL done) { if (!keep_log) self->log.hidden = YES; self->log.alpha = 1; self->log.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6]; self->gear.hidden = YES; self->copyButton.hidden = YES; self->lastButton.hidden = YES; }];
 }
 - (void)second {
     static int seconds;
     /* A screen that has stayed black: the button comes back. */
     if (copyButton.hidden && CFAbsoluteTimeGetCurrent() - last_picture > 75) copyButton.hidden = NO, copyButton.alpha = 1;
     double quiet = CFAbsoluteTimeGetCurrent() - last_picture;
-    bool show = !splash && now->state == 1 && pictures > 0 && last_lit == 0 && quiet > 60;
+    bool show = handed && now->state == 1 && pictures > 0 && last_lit == 0 && quiet > 60;
     /* Only a note: nothing is stopped or given up. On the iPhone HarmonyOS may need minutes between its boot animation and its first screen. */
     if (show) waiting.text = [NSString stringWithFormat:@"HarmonyOS is still starting (%d programs): nothing new on its screen for %.0f s.\nLeave it running; on an iPhone this can take several minutes. Copy Report tells what it is doing.", harbor_running(), quiet];
     if (waiting.hidden == show) waiting.hidden = !show;
@@ -847,7 +864,10 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
         busy_at = (at + 1) % 24;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ harbor_busy(busy[at], sizeof busy[at]); if (whole) note(); });
     }
-    log.hidden = ![NSUserDefaults.standardUserDefaults boolForKey:SHOW_LOG];
+    if (handed) log.hidden = ![NSUserDefaults.standardUserDefaults boolForKey:SHOW_LOG];
+    [self showLog];
+}
+- (void)showLog {
     if (log.hidden || logged == now->written) return;
     logged = now->written;
     /* The last screenful is enough here. */

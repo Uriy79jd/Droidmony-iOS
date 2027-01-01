@@ -321,6 +321,24 @@ static void tell(uint32_t group, const uint8_t *b, size_t n) {
     unlock(&listeners_l);
 }
 static void link_news(int i) { uint8_t b[256]; tell(1, b, link_words(b, i, 0, 0, 0)); }
+/* News of a device for whoever listens to NETLINK_KOBJECT_UEVENT (15), group 1, as the kernel sends it: "ACTION@DEVPATH", then KEY=VALUE, each
+ * ending in 0 (build 21 on the iPhone: HarmonyOS' battery service read the battery once and never again; it rereads /sys/class/power_supply
+ * when a power_supply uevent comes, and none ever came). */
+void k_uevent(const char *action, const char *devpath, const char *subsystem, const char *keys) {
+    char b[1024]; size_t n = (size_t)snprintf(b, sizeof b, "%s@%s", action, devpath) + 1;
+    n += (size_t)snprintf(b + n, sizeof b - n, "ACTION=%s", action) + 1;
+    n += (size_t)snprintf(b + n, sizeof b - n, "DEVPATH=%s", devpath) + 1;
+    n += (size_t)snprintf(b + n, sizeof b - n, "SUBSYSTEM=%s", subsystem) + 1;
+    for (const char *k = keys; k && *k && n < sizeof b - 2;) {             /* keys: lines "KEY=VALUE\n" */
+        const char *e = strchr(k, '\n'); size_t l = e ? (size_t)(e - k) : strlen(k);
+        if (l && n + l + 1 < sizeof b) memcpy(b + n, k, l), b[n + l] = 0, n += l + 1;
+        k += l + (e != NULL);
+    }
+    static _Atomic uint64_t seq; n += (size_t)snprintf(b + n, sizeof b - n, "SEQNUM=%llu", (unsigned long long)atomic_fetch_add(&seq, 1) + 100) + 1;
+    lock(&listeners_l);
+    for (netlink *s = listeners; s; s = s->next) if (s->proto == 15 && (s->groups & 1)) news_for(s, b, MIN(n, sizeof b), 1);
+    unlock(&listeners_l);
+}
 static void address_news(int i, uint32_t ip, bool there) { uint8_t b[256]; tell(0x10, b, address_words(b, i, ip, there, 0, 0, 0)); }
 /* The value of one attribute of a question; from: where the attributes start. */
 static bool asked_for(const uint8_t *p, size_t n, size_t from, int type, void *to, size_t room) {

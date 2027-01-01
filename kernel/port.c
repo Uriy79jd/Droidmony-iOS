@@ -181,6 +181,12 @@ void *k_port_signal_stack(void) {
     sigaltstack(&s, NULL);
     return p;
 }
+void *k_port_signal_stack_at(void *p, size_t n) {       /* one the caller has (kernel/host.c: from the host's own addresses) */
+    stack_t s = { .ss_sp = p, .ss_size = n };
+    sigaltstack(&s, NULL);
+    return p;
+}
+void k_port_signal_stack_off(void) { stack_t s = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK }; sigaltstack(&s, NULL); }
 void k_port_signal_stack_end(void *p) {
     stack_t s = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK };
     sigaltstack(&s, NULL);
