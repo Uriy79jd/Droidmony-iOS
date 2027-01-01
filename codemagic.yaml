@@ -15,7 +15,7 @@ workflows:
           set -euo pipefail
           mkdir -p empty/files && touch empty/index empty/data.bin
           BUILD="${BUILD_NUMBER:-0} (${CM_COMMIT:0:7})" NUMBER="${BUILD_NUMBER:-1}" bash app/build.sh empty out
-          xcrun vtool -show-build out/Harbor.app/Harbor | head -20
+          xcrun vtool -show-build out/Harbor.app/Harbor | sed -n '1,20p'
       - name: Zig
         script: |
           python3 -m venv "$HOME/py" && "$HOME/py/bin/pip" -q install ziglang
@@ -24,13 +24,13 @@ workflows:
           set -euo pipefail
           bash install/build.sh "$HOME/install" "$HOME/py/bin/python"
           rm -rf out/Harbor.app/install && cp -R "$HOME/install" out/Harbor.app/install
-          find out/Harbor.app/install -type f | sed 's|^out/Harbor.app/||' | sort | head -200
+          find out/Harbor.app/install -type f | sed 's|^out/Harbor.app/||' | sort | sed -n '1,200p'
       - name: The IPA (no zip64, Info.plist and the program first)
         script: |
           set -euo pipefail
           rm -rf Payload && mkdir Payload && mv out/Harbor.app Payload/Droidmony.app
           python3 app/ipa.py Payload/Droidmony.app Droidmony.ipa 2000000000
-          unzip -l Droidmony.ipa | head -8; unzip -l Droidmony.ipa | tail -2
+          unzip -l Droidmony.ipa | sed -n '1,8p;$p'   # sed reads it all: head closed the pipe early and pipefail ended the step (exit 141, build 23)
           zipinfo -v Droidmony.ipa | grep -ci zip64 || true
           ls -la Droidmony.ipa
           shasum -a 256 Droidmony.ipa | tee Droidmony.ipa.sha256

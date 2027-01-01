@@ -6,12 +6,13 @@
 #include <stdio.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <unistd.h>
 
 enum { STACK = 256 << 10, SPARE = 32, STAY = 4 };           /* STAY: so many host threads wait for work however long it takes */
 #define IDLE 3000000000ull
 
 typedef struct k_host { uint64_t sp; pthread_t thread; pthread_cond_t c; k_thread *next; struct k_host *below; void *block; bool ended, lent;
-                        uint64_t frame[20]; k_thread *on_it; } k_host;
+                        uint64_t frame[20]; k_thread *on_it; int grade; } k_host;
 static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
 static k_thread *ready, **ready_end = &ready;
 static k_host *idle;                                       /* the last one to become idle first: its caches are warm */
@@ -43,7 +44,8 @@ void k_first(void);
  * page below each stack and its signal stack. k_host_zone_has() lets mmap/munmap/mprotect/mremap refuse it to programs.
  * test/hostguard-test.sh: fails with the build-21 kernel (host thread stacks made where a program's memory had been), passes now. */
 #define ZONE (4ull << 30)
-enum { HSTACK = 128 << 10, HSIG = 64 << 10, HBLOCK = PAGE + HSIG + PAGE + HSTACK, RETIRE = 64 };
+enum { HSTACK = 128 << 10, HSIG = 64 << 10, HBLOCK = PAGE + HSIG + PAGE + HSTACK, RETIRE = 256 };
+#define RETIRED_FOR 10000000000ull              /* a host thread that ended may still stand on its block for a moment (pthread_exit, its keys' destructors) */
 static uint64_t zone_lo, zone_hi, zone_next; static int zone_full_said;
 static pthread_mutex_t zone_m = PTHREAD_MUTEX_INITIALIZER;
 bool k_host_zone_has(uint64_t at, uint64_t len) { uint64_t lo = __atomic_load_n(&zone_lo, __ATOMIC_ACQUIRE); return lo && at < zone_hi && at + len > lo; }
@@ -115,7 +117,7 @@ static void *block_new(void) {
     uint64_t now = k_now();
     pthread_mutex_lock(&zone_m);
     void *b = NULL;
-    for (int i = 0; i < n_retired; i++) if (now - retired[i].when > 2000000000ull) { b = retired[i].b; retired[i] = retired[--n_retired]; break; }
+    for (int i = 0; i < n_retired; i++) if (now - retired[i].when > RETIRED_FOR) { b = retired[i].b; retired[i] = retired[--n_retired]; break; }
     pthread_mutex_unlock(&zone_m);
     if (b) return b;
     if (getenv("HARBOR_TEST_OLD_STACKS")) return NULL;             /* as build 21: pthread's own stack, mmap anywhere */
@@ -156,14 +158,35 @@ static void host_check(k_thread *t, k_host *h) {
 /* One turn of a program's thread, on this host thread, until it sleeps or ends. */
 static uint64_t used(void) { struct timespec s; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &s); return (uint64_t)s.tv_sec * 1000000000 + (uint64_t)s.tv_nsec; }
 void k_used(k_thread *t) { uint64_t c = used(); t->used += c - t->clock, t->clock = c; }
-/* What people see move goes first: the main threads of apps and of what puts pictures together. Who only takes notes goes last. */
-static __thread int grade;                  /* of this host thread: 1 first, 0 like most, -1 last */
-void k_grade(int want) {
-    if (want == grade) return;
-    grade = want;
+/* What people see move goes first: the main threads of apps and of what puts pictures together. Who only takes notes goes last.
+ * The grade is the host thread's own, kept in its k_host, never in a thread-local (build 23). Builds 20, 21 and 22 on the iPhone all ended at
+ * host_main's first k_grade (Harbor+0x35670/+0x35704/+0x35e74: ldr w9,[x21 or x22] with that register 0, fault address 0), right after
+ * _pthread_start: `grade` was a __thread variable at offset 0 of Harbor's thread-locals, and on Apple those are made at a thread's first use
+ * by dyld with calloc (dyld ThreadLocalVariables::instantiateVariable), unchecked: when calloc fails, the thread's variables are at address 0.
+ * Harbor's block was 2 MB (the installer's two 1 MB thread_local buffers, convert/native/hmos.cc and firmware/image.cc, now plain memory),
+ * asked for by every new host thread, and in build 22's runs the host had just been refused 12 to 14 MB (vm_remap 3, mmap ENOMEM) 0.4 s
+ * before the end. Now the block is about a KB, the host thread looks whether it has it before it takes up any program (locals_there) and
+ * gets the memory held without rights back to the host while it waits, and its grade needs none of it. */
+static void host_grade(k_host *h, int want) {
+    if (want == h->grade) return;
+    h->grade = want;
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(want > 0 ? QOS_CLASS_USER_INTERACTIVE : want < 0 ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
 #endif
+}
+void k_grade(int want) { k_thread *t = k_self(); if (t && t->on) host_grade(t->on, want); }
+/* Does this thread have its thread-locals? (only an Apple thread can lack them: made at the first use, unchecked, see above) */
+static __thread char locals_probe;
+static bool locals_there(void) { char *p = &locals_probe; __asm__ volatile("" : "+r"(p)); if ((uintptr_t)p < 65536) return false; *(volatile char *)p = 1; return true; }
+bool k_give_host_memory(void);                  /* mem.c: what is held without rights goes back to the host */
+static _Atomic int locals_said;
+static void wait_for_locals(void) {
+    for (int tries = 0; !locals_there(); tries++) {
+        if (!tries && atomic_fetch_add(&locals_said, 1) < 16) k_say("host thread: no memory for its own thread-locals (the host refused it): memory held without rights goes back to the host, and it waits");
+        k_give_host_memory();
+        if (tries >= 500) { k_say("host thread: still no thread-locals after 10 s: goes on without them"); return; }
+        usleep(20000);
+    }
 }
 static int grade_of(const k_thread *t) {
     const k_process *p = t->proc;
@@ -172,7 +195,7 @@ static int grade_of(const k_thread *t) {
     return !strcmp(p->comm, "hilogd") || !strcmp(p->comm, "hiview") ? -1 : 0;
 }
 static void turn(k_host *h, k_thread *t) {
-    k_grade(grade_of(t));
+    host_grade(h, grade_of(t));
     t->host = h->thread, t->on = h, t->clock = used();
     k_port_thread_begin(t);
     h->lent = true, h->on_it = NULL;
@@ -189,6 +212,7 @@ static void *host_main(void *arg) {
     k_host *h = arg;
     h->thread = pthread_self();
     void *signals = h->block ? k_port_signal_stack_at((char *)h->block + PAGE, HSIG) : k_port_signal_stack();
+    wait_for_locals();
     pthread_mutex_lock(&m);
     for (;;) {
         k_thread *t = h->next;

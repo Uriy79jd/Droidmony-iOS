@@ -222,12 +222,12 @@ static void arena_back(uint64_t a, uint64_t b) {
  * unmapped then wrote into whatever of Harbor's came there (builds 20/21 on the iPhone: a host thread's saved x21, Harbor+0x35704). Held
  * without rights, such a write faults and the program gets SIGSEGV, as on Linux. The oldest go back to the host once more than QUAR_BYTES or
  * QUAR_N places are held; a program that maps over one with MAP_FIXED gets it at once (unquarantine). */
-#ifdef __APPLE__
-enum { QUAR_N = 4096 };
-#else
-enum { QUAR_N = 256 };                      /* the Linux harness' 65,530 mappings (boot 22C: 1024 held ate its last room) */
-#endif
-#define QUAR_BYTES (1ull << 30)
+/* Build 23: the iPhone held 4096 places / 1 GB in build 22 (1293 places, 238 MB 3 s into a run) and its runs ended at 29 s, twice, 0.4 s
+ * after the host refused 12-14 MB (vm_remap 3, mmap ENOMEM): iOS puts mmap/vm_allocate/vm_remap "anywhere" into a few ranges of the app's
+ * addresses (XNU vm_map_range_configure, default and heap ranges), which run out long before the 512 GB do. So few and small now, and all of
+ * it goes back whenever the host is refused anything (k_give_host_memory). */
+enum { QUAR_N = 256 };                      /* also the Linux harness' 65,530 mappings (boot 22C: 1024 held ate its last room) */
+#define QUAR_BYTES (128ull << 20)
 static struct { uint64_t a, b; } quar[QUAR_N]; static int quar_head, quar_n; static uint64_t quar_bytes, quar_given, quar_dropped; static k_lock quar_l = K_LOCK_INIT;
 static int no_quarantine = -1;
 void harbor_quarantine(char *text, size_t room);
@@ -264,6 +264,7 @@ static bool quar_give_up(void) {
     if (n) k_say("memory given back and held without rights: %llu MB in %d places given to the host at once (no place otherwise)", (unsigned long long)bytes >> 20, n);
     return n > 0;
 }
+bool k_give_host_memory(void) { return quar_give_up(); }
 void harbor_quarantine(char *text, size_t room) {
     k_lock_host(&quar_l);
     snprintf(text, room, "memory given back and held without rights: %llu MB in %d places (%llu in all, %llu given to the host early)", (unsigned long long)quar_bytes >> 20, quar_n, (unsigned long long)quar_given, (unsigned long long)quar_dropped);
@@ -1041,7 +1042,7 @@ const k_ops k_program_ops = { .name = "program", .read = program_read, .seek = s
 /* ---- fork ----
  * What a process has while a copy of it, or the one it was copied from, uses the same addresses (share.c). */
 typedef struct { uint64_t at, len; void *copy; } copying;
-static void copy_out(void *arg) { copying *c = arg; c->copy = k_port_copy(c->at, c->len); }
+static void copy_out(void *arg) { copying *c = arg; c->copy = k_port_copy(c->at, c->len); if (!c->copy && quar_give_up()) c->copy = k_port_copy(c->at, c->len); }
 
 static _Atomic int odd_saves;
 char k_port_copy_failed[160];

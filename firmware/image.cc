@@ -14,7 +14,7 @@ struct Image;
 struct Node{ u64 size; u32 mode; u32 links; u64 a,b; /* where its data is: by kind of file system */ u8 layout; };
 struct Image{ int fd; u64 n; bool ext; u32 bs; u64 meta; u32 per,isz,dsz,first; bool wide;
   u8*win[2]; u64 win_at[2]; u32 win_len[2]; int next; /* the pieces of it held now, see ip() */ };
-struct Job{ Image im; const char*skip; bool (*tell)(void*,u64 bytes,const char*name); void*arg; char err[200]; u64 bytes; u64 files; int rootlen;
+struct Job{ Image im; u8*piece; /* 1 MB for one lz4 piece, made at the first (was thread_local: on iOS every host thread of Harbor then got it, see kernel/host.c) */ const char*skip; bool (*tell)(void*,u64 bytes,const char*name); void*arg; char err[200]; u64 bytes; u64 files; int rootlen;
   struct Seen{ u64 nid; char*path; }*seen; int nseen,cseen; };
 #define BAD(...) do{ if(!j.err[0])snprintf(j.err,sizeof j.err,__VA_ARGS__); return false; }while(0)
 // An image lies in the container as a file, and some are many gigabytes: held whole (mapped), its pages counted
@@ -47,8 +47,8 @@ static bool put(Out&o,const u8*p,u64 n){ if(o.fd<0){ if(o.cap-o.len<n)return fal
 static bool put_image(Out&o,Image&i,u64 at,u64 len){ if(at>i.n||i.n-at<len){ errno=EIO; return false; } while(len){ u64 rest=(u64)WINSZ-(at&(WINSZ-1)); u32 n=(u32)(len<rest?len:rest); const u8*p=ip(i,at,n); if(!p)return false; if(!put(o,p,n))return false; at+=n; len-=n; } return true; }
 static bool e_packed(Job&j,const Node&n,Out&o){ Image&i=j.im; u64 h=(n.b+7)&~7ull; u16 adv; u8 alg,cl; if(!get(i,h+4,adv)||!get(i,h+6,alg)||!get(i,h+7,cl)||alg||cl&7||adv&~1u)BAD("a kind of compression that is not known here (%x %x %x)",adv,alg,cl);
   u64 total=(n.size+4095)>>12; bool full=n.layout==1; u64 base=full?h+16:h+8; u64 c4=0,c2=0; if(!full){ c4=(32-base%32)/4; if(c4==8)c4=0; if(c4>total)c4=total; if(adv&1)c2=(total-c4)&~15ull; }
-  static thread_local u8 out[1<<20]; bool have=false,plain=false; u64 start=0; u32 blk=0;
-  auto flush=[&](u64 end)->bool{ if(!have)return true; if(end>n.size)end=n.size; if(end<=start)return true; u64 len=end-start; if(len>sizeof out)BAD("a piece of %llu bytes",(unsigned long long)len); u64 at=(u64)blk<<12; if(at>i.n||i.n-at<4096)BAD("a block outside of the image");
+  enum{ PIECE=1<<20 }; if(!j.piece&&!(j.piece=(u8*)malloc(PIECE)))BAD("no memory for a piece"); u8*out=j.piece; bool have=false,plain=false; u64 start=0; u32 blk=0;
+  auto flush=[&](u64 end)->bool{ if(!have)return true; if(end>n.size)end=n.size; if(end<=start)return true; u64 len=end-start; if(len>PIECE)BAD("a piece of %llu bytes",(unsigned long long)len); u64 at=(u64)blk<<12; if(at>i.n||i.n-at<4096)BAD("a block outside of the image");
     const u8*s=ip(i,at,4096),*se=s?s+4096:nullptr; if(!s)BAD("a block outside of the image"); if(plain){ if(len>4096)BAD("a plain piece of %llu bytes",(unsigned long long)len); return put(o,s,len)||(snprintf(j.err,sizeof j.err,"%s",strerror(errno)),false); }
     while(s<se&&!*s)s++; if(!lz4(s,se,out,len))BAD("a damaged piece"); return put(o,out,len)||(snprintf(j.err,sizeof j.err,"%s",strerror(errno)),false); };
   for(u64 k=0;k<total;k++){ u32 type,ofs,b=0; if(full){ u64 p=base+k*8; u16 a,c; if(!get(i,p,a)||!get(i,p+2,c)||!get(i,p+4,b))BAD("cut off"); type=a&3; ofs=c; }
@@ -108,7 +108,7 @@ static void unpack(int fd,const char*from,const char*as,const char*out,const cha
 #ifdef POSIX_FADV_DONTNEED
   posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
 #endif
-  free(i.win[0]); free(i.win[1]); strcpy(err,j.err); *bytes=j.bytes; for(int k=0;k<j.nseen;k++)free(j.seen[k].path); free(j.seen); delete jp; }
+  free(i.win[0]); free(i.win[1]); free(j.piece); strcpy(err,j.err); *bytes=j.bytes; for(int k=0;k<j.nseen;k++)free(j.seen[k].path); free(j.seen); delete jp; }
 
 #if defined(IMAGE_LIB)
 // For the phone's installer (install/installer.cc): the same as main() below, with a callback every 8 MB.

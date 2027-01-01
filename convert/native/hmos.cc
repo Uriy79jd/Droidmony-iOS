@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <dirent.h>
@@ -47,8 +48,11 @@ static bool copy_file(const std::string &from, const std::string &to, bool move)
     if (move && !rename(from.c_str(), to.c_str())) return true;
     int in = open(from.c_str(), O_RDONLY | O_CLOEXEC); if (in < 0) return false;
     int fd = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) { close(in); return false; }
-    static thread_local char b[1 << 20]; bool ok = true; ssize_t k;           // in pieces: a file of the firmware can be large
-    while ((k = read(in, b, sizeof b)) > 0) if (!write_all(fd, b, (size_t)k)) { ok = false; break; }
+    // in pieces: a file of the firmware can be large. Not thread_local (build 23): on iOS a Mach-O's thread-locals are one block per thread,
+    // so 1 MB here was 1 MB more for every thread of Harbor at its first thread-local (kernel/host.c)
+    enum { PIECE = 1 << 20 }; char *b = (char *)malloc(PIECE); bool ok = b != nullptr; ssize_t k = 0;
+    while (ok && (k = read(in, b, PIECE)) > 0) if (!write_all(fd, b, (size_t)k)) { ok = false; break; }
+    free(b);
     if (k < 0) ok = false;
     close(in); close(fd);
     if (ok && move) unlink(from.c_str());
