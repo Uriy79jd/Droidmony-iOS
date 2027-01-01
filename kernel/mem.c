@@ -139,6 +139,7 @@ void k_check_memory(k_memory *m) {
 void k_check_memory(k_memory *m) { (void)m; }
 #endif
 
+uint64_t k_uncopied_again(void);
 /* ---- a place for great reservations ----
  * Programs ask for great pieces of addresses that they fill bit by bit: ArkTS' heap 768 MB without rights at each app's start (libark_jsruntime;
  * "mmap failed with error code: Out of memory" ends the app with SIGABRT), the web engine 8 GB at a multiple of 8 GB. On the iPhone HarmonyOS
@@ -249,6 +250,9 @@ void harbor_great_places(char *text, size_t room) {
              (unsigned long long)ar.in_use >> 20, (unsigned long long)ar.peak >> 20, (unsigned long long)fr >> 20, (unsigned long long)longest >> 20,
              (unsigned long long)ar.taken, (unsigned long long)ar.refused, (unsigned long long)ar.given_up >> 20);
     k_unlock_host(&ar_l);
+    uint64_t again = k_uncopied_again();
+    size_t n = strlen(text);
+    if (again && n < room) snprintf(text + n, room - n, "; forks refused at once, memory that could not be put aside before: %llu", (unsigned long long)again);
 }
 
 /* k_port_reserve anywhere; Linux tests (HARBOR_TEST_NO_BIG_PLACE=1): as on the phone after a while, no piece of 256 MB or more outside */
@@ -976,6 +980,24 @@ typedef struct { uint64_t at, len; void *copy; } copying;
 static void copy_out(void *arg) { copying *c = arg; c->copy = k_port_copy(c->at, c->len); }
 
 static _Atomic int odd_saves;
+char k_port_copy_failed[160];
+/* A part that could not be put aside once is not tried again for the same process: it asks again and again (build 20 on the iPhone:
+ * taticSubscriber forked every 2.5 ms, each time copying 19 MB of libohosffmpeg.z.so's data in vain and saying so). Its fork fails at once. */
+static struct { int pid; uint64_t at, len; uint64_t n; } uncopied[32]; static int uncopied_next; static k_lock uncopied_l = K_LOCK_INIT;
+static bool failed_before(int pid, uint64_t at, uint64_t len) {
+    bool r = false;
+    lock(&uncopied_l);
+    for (size_t i = 0; i < LEN(uncopied); i++) if (uncopied[i].pid == pid && uncopied[i].at == at && uncopied[i].len == len) { uncopied[i].n++, r = true; break; }
+    unlock(&uncopied_l);
+    return r;
+}
+static void failed_now(int pid, uint64_t at, uint64_t len) {
+    lock(&uncopied_l);
+    int i = uncopied_next; uncopied_next = (uncopied_next + 1) % (int)LEN(uncopied);
+    uncopied[i].pid = pid, uncopied[i].at = at, uncopied[i].len = len, uncopied[i].n = 1;
+    unlock(&uncopied_l);
+}
+uint64_t k_uncopied_again(void) { uint64_t n = 0; lock(&uncopied_l); for (size_t i = 0; i < LEN(uncopied); i++) if (uncopied[i].n > 1) n += uncopied[i].n - 1; unlock(&uncopied_l); return n; }
 k_saved *k_save_memory(k_memory *m, k_process *owner) {
     k_saved *s = calloc(1, sizeof *s);
     lock(&m->l);
@@ -990,15 +1012,21 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
         if (((m->r[i].at | m->r[i].len) & (PAGE - 1)) && atomic_fetch_add(&odd_saves, 1) < 12)      /* a part of a host page: the iPhone's copy takes the whole page */
             k_say("%s[%d]: saves %#llx+%#llx %s (not whole pages of the host)", owner->comm, owner->pid, (unsigned long long)m->r[i].at, (unsigned long long)m->r[i].len, m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-");
         copying c = { m->r[i].at, m->r[i].len, NULL };
-        if (!k_try(copy_out, &c)) { k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : ""); c.copy = NULL; }
+        bool again = failed_before(owner->pid, c.at, c.len);
+        k_port_copy_failed[0] = 0;
+        if (again) { }
+        else if (!k_try(copy_out, &c)) { k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : ""); c.copy = NULL; }
         {
             s->copy[i] = c.copy;
             /* No copy: the one that goes on would write over what this one has there, and this one would go on later with that (build 19 on
              * the iPhone: SceneBoard's stacks and jemalloc heaps "not put aside", then the whole app ended on a jump to 0). So nothing is
              * put aside at all: the fork fails (ENOMEM), or the exchange does not happen. */
             if (!c.copy) {
-                k_say("%s[%d]: no copy of %#llx+%#llx %s: it cannot be put aside, so %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "",
-                      "the copy is not made");
+                if (!again) {
+                    failed_now(owner->pid, c.at, c.len);
+                    k_say("%s[%d]: no copy of %#llx+%#llx %s (prot %u): it cannot be put aside (%s), so the copy is not made; asked again, it fails at once, unsaid", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "",
+                          m->r[i].prot & 7, k_port_copy_failed[0] ? k_port_copy_failed : "the copy faulted");
+                }
                 for (int k = 0; k < i; k++) if (s->copy[k]) munmap(s->copy[k], s->r[k].len);
                 for (int k = 0; k <= i; k++) drop(&s->r[k]);          /* only those made so far (part() above) */
                 free(s->r), free(s->copy), free(s);

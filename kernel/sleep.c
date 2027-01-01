@@ -42,6 +42,23 @@ void k_queue_del(k_waiter *w) {
     unlock(&w->q->l);
     w->q = NULL;
 }
+void k_wait_begin(k_queue *q, k_waiter *w) {
+    k_thread *t = k_self();
+    k_queue_add(q, w);
+    if (t) w->mine = t->waits, t->waits = w;
+}
+void k_wait_end(k_waiter *w) {
+    k_thread *t = k_self();
+    k_queue_del(w);
+    if (!t) return;
+    for (k_waiter **p = &t->waits; *p; p = &(*p)->mine) if (*p == w) { *p = w->mine; break; }
+    w->mine = NULL;
+}
+int k_waits_drop(k_thread *t) {
+    int n = 0;
+    for (k_waiter *w; (w = t->waits); n++) t->waits = w->mine, w->mine = NULL, k_queue_del(w);
+    return n;
+}
 void k_wake(k_queue *q) {
     lock(&q->l);
     for (k_waiter *w = q->first, *n; w; w = n) { n = w->next; w->fn(w); }

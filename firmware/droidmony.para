@@ -53,3 +53,12 @@ const.startup.prelink.enable = false
 # file (LoadWithRelroFile) made where another process had it (inferred cause). An app that shows a web page loads the engine itself, in its own
 # process: if it crashes there, only that app ends, not appspawn, which is critical.
 const.startup.appspawn.preload.arkwebEngine = false
+
+# foundation is not ended by XCollie's task watchdog (build 20 on the phone: foundation's LoadAbilityTask on sq_app_mgr_task_queue_11 waited
+# more than 30 s for com.huawei.hmos.location and com.huawei.hmos.inputmethod, slow to start here; XCollie's FfrtCallback reported it twice
+# and, finding no frozen binder peer to kill, called LeftTimeExitProcess: "Process is going to exit", foundation _exit(0), the whole system
+# started over). The 30 s are fixed in XCollie (FFRT_CALLBACK_TIME in hiviewdfx_hicollie watchdog_inner.cpp, no parameter); the one way around
+# it there is this parameter: IsProcessDebug (xcollie_utils.cpp) spares the process whose name (/proc/<pid>/cmdline, its last path part, which
+# sa_main sets to "foundation"; Harbor build 21 gives the arguments as the program left them, as Linux does) is this. The blocked task is still
+# reported (hiview), and the abilities' own time limits (ratio 10 above) still apply.
+hiviewdfx.appfreeze.filter_bundle_name = foundation

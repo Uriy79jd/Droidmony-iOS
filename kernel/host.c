@@ -14,16 +14,36 @@ static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
 static k_thread *ready, **ready_end = &ready;
 static k_host *idle;                                       /* the last one to become idle first: its caches are warm */
 static int hosts, most, sleeping, refused;
-static void *spare[SPARE]; static int spares;
+/* Stacks of threads that ended are kept for the next, all of them, and never given back to iOS (build 20 on the iPhone: Harbor+0x35670, a host
+ * thread's own saved x21 found zeroed after a program's thread ran on it. Its stack had been made where a program's thread stack was unmapped
+ * a moment before, beyond the 32 spares kept then, and something that still pointed into the old stack wrote there: addresses of the guests'
+ * stacks must never become anything else). Beyond the first SPARE their memory is given back (MADV_FREE, REUSABLE on Apple) but the addresses
+ * stay theirs. test/stackreuse-test.sh watches that no host thread's stack is
+ * ever made where a program's thread stack was. */
+static void **spare; static int spares, spare_room;
+static bool *spare_freed;
+#ifdef __APPLE__
+#define GIVE_BACK MADV_FREE_REUSABLE
+#else
+#define GIVE_BACK MADV_FREE
+#endif
 
 void k_switch(uint64_t *from, uint64_t to);                 /* enter.S */
 void k_first(void);
 
 static void *stack_new(void) {
     pthread_mutex_lock(&m);
-    void *s = spares ? spare[--spares] : NULL;
+    void *s = NULL; bool freed = false;
+    if (spares) s = spare[--spares], freed = spare_freed[spares];
     pthread_mutex_unlock(&m);
-    if (s) return s;
+    if (s) {
+#ifdef __APPLE__
+        if (freed) madvise((char *)s + PAGE, STACK, MADV_FREE_REUSE);
+#else
+        (void)freed;
+#endif
+        return s;
+    }
     s = mmap(NULL, STACK + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (s == MAP_FAILED) return NULL;
     mprotect(s, PAGE, PROT_NONE);
@@ -31,9 +51,20 @@ static void *stack_new(void) {
 }
 static void stack_free(void *s) {
     pthread_mutex_lock(&m);
-    if (spares < SPARE) spare[spares++] = s, s = NULL;
+    bool give = spares >= SPARE;
     pthread_mutex_unlock(&m);
-    if (s) munmap(s, STACK + PAGE);
+    if (give) madvise((char *)s + PAGE, STACK, GIVE_BACK);      /* before it is listed: from then on another thread may take it */
+    pthread_mutex_lock(&m);
+    if (spares == spare_room) {
+        int room = spare_room ? spare_room * 2 : 64;
+        void **n = realloc(spare, sizeof *n * (size_t)room);
+        if (n) spare = n;
+        bool *f = n ? realloc(spare_freed, sizeof *f * (size_t)room) : NULL;
+        if (f) spare_freed = f, spare_room = room;
+    }
+    if (spares < spare_room) spare_freed[spares] = give, spare[spares++] = s;
+    /* else no memory even for the list: the stack stays where it is, unused, and is never unmapped */
+    pthread_mutex_unlock(&m);
 }
 
 /* One turn of a program's thread, on this host thread, until it sleeps or ends. */

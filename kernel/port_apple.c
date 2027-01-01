@@ -368,7 +368,9 @@ void *k_port_copy(uint64_t at, uint64_t len) {
     if (!e && (now & VM_PROT_READ)) return (void *)a;
     if (!e) vm_deallocate(ME, a, len);
     if (atomic_fetch_add(&copies_said, 1) < 8) k_say("copying %#llx+%#llx page by page: vm_remap %d, protection %d of %d", (unsigned long long)at, (unsigned long long)len, e, now, most);
-    return copy_by_hand(at, len);
+    void *c = copy_by_hand(at, len);
+    if (!c) snprintf(k_port_copy_failed, sizeof k_port_copy_failed, "vm_remap %d (protection %d of %d), then no %llu bytes for a copy by hand (errno %d)", e, now, most, (unsigned long long)len, errno);
+    return c;
 }
 void k_port_copy_back(void *copy, uint64_t at, uint64_t len) {
     /* Back in place, and writable again (the kernel then sets what the program asked for): a copy that kept a piece's read-only protection

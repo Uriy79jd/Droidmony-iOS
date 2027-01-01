@@ -114,7 +114,7 @@ static bool copy_whole(void) { static int w = -1; if (w < 0) w = getenv("HARBOR_
 void *k_port_copy(uint64_t at, uint64_t len) {
     uint64_t from = copy_whole() ? DOWN(at) : at, n = copy_whole() ? UP(at + len) - from : len;
     char *p = mmap(NULL, n, PROT_READ | PROT_WRITE, NEVER, -1, 0);
-    if (p == MAP_FAILED) return NULL;
+    if (p == MAP_FAILED) { snprintf(k_port_copy_failed, sizeof k_port_copy_failed, "no %llu bytes for a copy (errno %d)", (unsigned long long)n, errno); return NULL; }
     static const char zero[4096];
     char b[4096];                           /* a mapped file may end before its last page does */
     for (uint64_t i = 0; i < n; i += 4096) if (k_copy(b, (char *)from + i, 4096) && memcmp(b, zero, 4096)) memcpy(p + i, b, 4096);

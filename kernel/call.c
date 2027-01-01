@@ -305,6 +305,8 @@ int k_syscall(k_thread *t) {
     jmp_buf here;
     if (_setjmp(here)) {
         if (t->held) k_say("call %llu left %d locks behind", (unsigned long long)t->last_call, t->held);
+        /* Its frames are gone: a wait it had begun is taken out of its queue now (unless a lock is left behind, which may be that queue's) */
+        else if (t->waits) { int n = k_waits_drop(t); k_say("%s[%d/%d]: call %llu faulted in the kernel while waiting: %d waits taken out of their queues", t->proc->comm, t->proc->pid, t->tid, (unsigned long long)t->last_call, n); }
         r = -L_EFAULT;
     } else {
         t->bad_address = &here;

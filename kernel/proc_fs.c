@@ -275,6 +275,22 @@ static void maps(FILE *f, k_process *p, bool more) {
     unlock(&m->l);
 }
 
+/* As Linux has it: the program's arguments as they are in its memory now. A program may write its name over them (sa_main writes "foundation"
+ * over "/system/bin/sa_main /system/profile/foundation.json", appspawn its apps' bundle names), and some read it back: XCollie compares it
+ * with hiviewdfx.appfreeze.filter_bundle_name (firmware/droidmony.para). What the program was started with stands when its memory is not in
+ * place (a copy of appspawn's that is out) or cannot be read. */
+static void cmdline(FILE *f, k_process *p) {
+    char b[4096]; size_t n = 0;
+    k_memory *m = p->mem, *sm = p->sharing;             /* k_tasks is held (as for maps): p and its memory stay */
+    bool in_place = m && !p->zombie && (!sm || sm->live == p);
+    uint64_t a = in_place ? m->args[0] : 0, e = in_place ? m->args[1] : 0;
+    if (a && e > a) { n = MIN(e - a, sizeof b); if (!k_copy(b, (void *)a, n)) n = 0; }
+    if (n) {
+        if (b[n - 1]) { size_t z = strnlen(b, n); n = z < n ? z + 1 : n; }        /* Linux: not ended by a zero, as far as the first string */
+        else while (n > 1 && !b[n - 2]) n--;                                       /* the zeros a shorter name left: one ends it */
+        fwrite(b, 1, n, f);
+    } else if (p->cmdline_len) fwrite(p->cmdline, 1, p->cmdline_len, f);
+}
 static char state(k_process *p) { return p->zombie ? 'Z' : p->stopped ? 'T' : 'S'; }
 void k_mounts_text(k_process *p, bool info, char **out, size_t *n);
 
@@ -293,7 +309,7 @@ static bool process_text(FILE *f, k_process *p, k_thread *t, const char *r) {
     } else if (is(r, "stat"))
         fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194560 100 0 0 0 10 10 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", tid, name, state(p), p->ppid, p->pgid, p->sid, p->nthreads, (unsigned long long)start, (unsigned long long)sum(p, 0) * 1024, (unsigned long long)sum(p, 1) / 64);
     else if (is(r, "statm")) fprintf(f, "%llu %llu %llu 1 0 %llu 0\n", (unsigned long long)sum(p, 0) / 16, (unsigned long long)sum(p, 1) / 64, (unsigned long long)sum(p, 1) / 64, (unsigned long long)sum(p, 2) / 16);
-    else if (is(r, "cmdline")) { if (p->cmdline_len) fwrite(p->cmdline, 1, p->cmdline_len, f); }
+    else if (is(r, "cmdline")) cmdline(f, p);
     else if (is(r, "comm")) fprintf(f, "%s\n", name);
     else if (is(r, "maps")) maps(f, p, false);
     else if (is(r, "smaps")) maps(f, p, true);

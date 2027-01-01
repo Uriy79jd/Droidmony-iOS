@@ -111,6 +111,7 @@ struct k_thread {
     k_thread *next_ready; k_timer nap; uint64_t x18;
     _Atomic uint64_t used; uint64_t used_before, clock;      /* processor time until it last slept, all in ns; its host thread's clock when it began to run */
     k_thread *next;                         /* of the same process */
+    struct k_waiter *waits;                 /* sleep.c: where it waits now (K_WAIT, poll, epoll, vfork), so none outlives its call */
 };
 k_thread *k_self(void);
 void k_grade(int want);                    /* the calling host thread: 1 before most others, 0, or -1 after them */
@@ -120,19 +121,25 @@ static inline void unlock(k_lock *l) { k_thread *t = k_self(); if (t) t->held--;
 /* ---- waiting ---- */
 typedef struct k_waiter k_waiter;
 typedef struct { k_lock l; k_waiter *first; } k_queue;
-struct k_waiter { k_waiter *next, **prev; k_queue *q; void (*fn)(k_waiter *); void *arg; };
+struct k_waiter { k_waiter *next, **prev; k_queue *q; void (*fn)(k_waiter *); void *arg; k_waiter *mine; };   /* mine: the thread's other waits */
 void k_queue_init(k_queue *q);
 void k_queue_add(k_queue *q, k_waiter *w);
 void k_queue_del(k_waiter *w);
 void k_wake(k_queue *q);
+/* A wait of the calling thread, on its stack or its own: listed with the thread, so that a call that does not return the usual way (a fault in
+ * the kernel, k_syscall's longjmp) or a thread that ends leaves no waiter in a queue behind (build 20 on the iPhone: a host thread's saved
+ * registers zeroed; a stale waiter's unlinking writes into where its frame was). */
+void k_wait_begin(k_queue *q, k_waiter *w);
+void k_wait_end(k_waiter *w);
+int k_waits_drop(k_thread *t);             /* what is left: taken out of its queues; how many */
 void k_wake_thread(k_thread *t);
 void k_wake_waiter(k_waiter *w);            /* fn for a waiting thread, which is arg */
 int k_sleep(uint64_t deadline);             /* until woken: 0; -L_ETIMEDOUT; or -L_EINTR. Deadlines are k_now() times, 0 for none */
 bool k_must_stop(k_thread *t);
 uint64_t k_now(void);
 uint64_t k_wall(void);                      /* since 1970 */                       /* nanoseconds, monotonic */
-#define K_WAIT(queue, until, cond) ({ k_waiter w_ = { .fn = k_wake_waiter, .arg = k_self() }; int r_ = 0; k_queue_add(queue, &w_); \
-    while (!(cond) && !(r_ = k_sleep(until))) { } k_queue_del(&w_); r_; })
+#define K_WAIT(queue, until, cond) ({ k_waiter w_ = { .fn = k_wake_waiter, .arg = k_self() }; int r_ = 0; k_wait_begin(queue, &w_); \
+    while (!(cond) && !(r_ = k_sleep(until))) { } k_wait_end(&w_); r_; })
 
 /* ---- threads of the host (host.c) ---- */
 bool k_host_run(k_thread *t);               /* sets it going; k_first is where it starts */
@@ -224,6 +231,7 @@ k_file *k_shm_new(const char *name, uint64_t size);
 int64_t k_shm_resize(k_file *f, uint64_t size);
 void *k_shm_memory(k_file *f);                               /* our own view of it */
 k_saved *k_save_memory(k_memory *m, k_process *owner);
+extern char k_port_copy_failed[160];                      /* port_*.c: why the last k_port_copy gave nothing */
 int k_restore_memory(k_memory *m, k_saved *saved);            /* how many parts of code could not be placed again (the process must not go on) */
 void k_code_lost(k_process *p, const char *name, uint64_t at);     /* harbor.c: said, and listed for the report */
 void k_forget_saved(k_memory *m, k_saved *saved);

@@ -14,10 +14,10 @@ static void add_waiter(k_poll *p, k_queue *q) {
     if (w->b->n == 32) { block *b = malloc(sizeof *b); b->n = 0, b->next = w->b, w->b = b; }
     k_waiter *k = &w->b->w[w->b->n++];
     k->fn = k_wake_waiter, k->arg = k_self();
-    k_queue_add(q, k);
+    k_wait_begin(q, k);
 }
 static void stop_waiting(waiting *w) {
-    for (block *b = w->b, *n; b; b = n) { n = b->next; for (int i = 0; i < b->n; i++) k_queue_del(&b->w[i]); if (b != &w->first) free(b); }
+    for (block *b = w->b, *n; b; b = n) { n = b->next; for (int i = 0; i < b->n; i++) k_wait_end(&b->w[i]); if (b != &w->first) free(b); }
 }
 struct l_pollfd { int fd; int16_t events, revents; };
 
@@ -179,9 +179,9 @@ static int64_t epoll_wait(int fd, uint64_t out, int n, uint64_t deadline, bool n
     happened ev[n];
     k_waiter w = { .fn = k_wake_waiter, .arg = k_self() };
     if (!(r = collect(e, ev, n)) && !now) {
-        k_queue_add(&e->q, &w);
+        k_wait_begin(&e->q, &w);
         while (!(r = collect(e, ev, n))) { int s = k_sleep(deadline); if (s) { r = s == -L_ETIMEDOUT ? collect(e, ev, n) : -L_EINTR; break; } }
-        k_queue_del(&w);
+        k_wait_end(&w);
     }
     k_put(f);
     if (r > 0 && !k_copy((void *)out, ev, sizeof *ev * (size_t)r)) return -L_EFAULT;

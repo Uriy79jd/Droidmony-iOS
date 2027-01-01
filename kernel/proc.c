@@ -458,6 +458,7 @@ void k_first(void) {                        /* where a thread starts, on its own
     k_thread *t = k_self();
     k_process *p = t->proc;
     k_enter(t);
+    if (t->waits) { int n = k_waits_drop(t); k_say("%s[%d/%d]: ends with %d waits still in queues: taken out", p->comm, p->pid, t->tid, n); }
     k_binder_thread_gone(t);
     k_gpu_thread_gone();
     /* A copy that shares its addresses (an app of appspawn) and is out at the moment must not write or unmap there: that is the other's memory. */
@@ -574,7 +575,7 @@ int64_t k_clone(k_thread *t) {
     }
     if (waits) {                            /* vfork: the memory is the child's until it is done with it, and nothing may interrupt that */
         k_waiter w = { .fn = k_wake_waiter, .arg = t };
-        k_queue_add(&c->ended, &w);
+        k_wait_begin(&c->ended, &w);
         pthread_mutex_lock(&t->m);
         t->asleep = true;
         while (!c->released) {
@@ -583,7 +584,7 @@ int64_t k_clone(k_thread *t) {
         }
         t->asleep = false, t->woken = false;
         pthread_mutex_unlock(&t->m);
-        k_queue_del(&w);
+        k_wait_end(&w);
         p->pins--;
     }
     return id;
