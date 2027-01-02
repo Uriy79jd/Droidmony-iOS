@@ -172,7 +172,7 @@ static struct {
     char full[400]; uint64_t full_n;                                              /* how things stood when it first had no room */
 } ar;
 static k_lock ar_l = K_LOCK_INIT;
-static _Atomic uint64_t lib_read, lib_only, lib_unclear, lib_kept, lib_kept_bytes, lib_wrong, lib_tails;      /* where a library goes, below */
+static _Atomic uint64_t lib_read, lib_only, lib_unclear, lib_kept, lib_kept_bytes, lib_wrong, lib_never, lib_tails;      /* where a library goes, below */
 static _Atomic uint64_t held_given_back, held_given_back_n, big_anywhere, big_refused;
 /* ---- when 'anywhere' has no room left for programs (build 25) ----
  * Build 24 on the iPhone: from 70 s programs found no place 'anywhere' even for 1 MB ("no place for 0-10 MB": sa_main, foundation, hiview,
@@ -867,9 +867,9 @@ void harbor_code_places(char *text, size_t room) {
              (unsigned long long)asked_n, (unsigned long long)none_n, (unsigned long long)short_n, (unsigned long long)taken_n, (unsigned long long)kept_total >> 20);
     if (w > 0 && (size_t)w < room) snprintf(text + w, room - (size_t)w, "; %llu MB of it in Harbor's own place, %llu MB without all of the addresses behind it", (unsigned long long)here >> 20, (unsigned long long)lame >> 20);
     size_t z = strlen(text);
-    if (z < room) snprintf(text + z, room - z, "; libraries placed by the loader: %llu known by what it read, %llu by length alone, %llu unclear; %llu of them where their code was kept (%llu MB), %llu without all behind them, %llu wrong",
+    if (z < room) snprintf(text + z, room - z, "; libraries placed by the loader: %llu known by what it read, %llu by length alone, %llu unclear; %llu of them where their code was kept (%llu MB), %llu without all behind them, %llu wrong, %llu did not come",
                            (unsigned long long)atomic_load(&lib_read), (unsigned long long)atomic_load(&lib_only), (unsigned long long)atomic_load(&lib_unclear), (unsigned long long)atomic_load(&lib_kept),
-                           (unsigned long long)atomic_load(&lib_kept_bytes) >> 20, (unsigned long long)atomic_load(&lib_tails), (unsigned long long)atomic_load(&lib_wrong));
+                           (unsigned long long)atomic_load(&lib_kept_bytes) >> 20, (unsigned long long)atomic_load(&lib_tails), (unsigned long long)atomic_load(&lib_wrong), (unsigned long long)atomic_load(&lib_never));
     unlock(&kept_l);
 }
 
@@ -987,15 +987,32 @@ static bool may_run(const char *what, const char *name) {
  * table_range), or the thread has looked at only one library (its header, not yet placed) of that length. Then the ask gets a place where
  * this library's code was kept, and the code is there when the loader maps it; or, with none kept, one in the code's share. What the loader
  * gives back at once behind the library (up to A) may be somebody else's by then: that much of its munmap is left out (tail). Where it is
- * not clear which library it is, it goes to the code's share too. If one ever turns out to be another than thought, none is given any more. */
+ * not clear which library it is, it goes to the code's share too. If one ever turns out to be another than thought, none is given any more.
+ *
+ * Build 32: the kept places are not given to libraries any more; they only go to the code's share, away from the heaps. Build 31 did not start
+ * HarmonyOS on the iPhone: from 24 s on every new program of appspawn's ended at a null pointer in the C library. What is proven
+ * (test/libraries-test.sh, "stranger"): addresses without rights that a program asked for itself, for memory of its own, were taken for
+ * those of the library it had looked at last when their number fitted, and then held that library's code, which cannot be written nor, on
+ * the iPhone, be replaced (any power of 2 from 4 KB to 4 MB counted as A, and a number just the library's length too). Now only what the
+ * loader asks for with its own A, 256 KB, counts. That this was the iPhone's fault is not proven; so the report says how often such an ask was
+ * not followed by the library (lib_never), before anything is given again. */
 enum { LOADS = 1024 };
 struct k_loads { const k_program *head[LOADS]; int n; bool many, read; const k_program *last, *meant; uint64_t base, tail, tail_end; };
+/* may a library get the place where its code was kept? Only in the tests (HARBOR_TEST_LIBRARIES=1). */
+static bool libraries_again(void) {
+#ifdef __linux__
+    static int o = -1; if (o < 0) o = getenv("HARBOR_TEST_LIBRARIES") != NULL;
+    return o && !atomic_load(&lib_wrong);
+#else
+    return false;
+#endif
+}
 static bool no_libraries(void) {
 #ifdef __linux__
     static int o = -1; if (o < 0) o = getenv("HARBOR_TEST_NO_LIBRARIES") != NULL;     /* test/libraries-test.sh: as build 30 */
     if (o) return true;
 #endif
-    return atomic_load(&lib_wrong) > 0;
+    return false;
 }
 static struct k_loads *loads(void) {
     k_thread *t = k_self();
@@ -1015,25 +1032,30 @@ static void loads_head(const k_program *g) {        /* a part of g's file mapped
 static void loads_placed(const k_program *g, uint64_t base) {      /* g's start mapped at base, a place it had already */
     struct k_loads *l = k_self() ? k_self()->loads : NULL;
     if (!l) return;
-    if (l->meant && l->base == base && l->meant != g && !atomic_fetch_add(&lib_wrong, 1))
-        k_say("%s[%d]: the place of kept code of %s was given, but %s comes there: no more such places in this run", PROC->comm, PROC->pid, l->meant->path, g->path);
-    l->meant = NULL;
+    if (l->meant && (!l->base || l->base == base)) {
+        if (l->meant != g && atomic_fetch_add(&lib_wrong, 1) < 12)
+            k_say("%s[%d]: %s was thought to come next, but %s does", PROC->comm, PROC->pid, l->meant->path, g->path);
+        l->meant = NULL;
+    }
     if (l->last == g) l->last = NULL;
     for (int i = l->n; i--;) if (l->head[i] == g) { l->head[i] = l->head[--l->n]; break; }
     if (!l->n) l->many = false;
 }
 /* Does the loader ask for asked bytes to place g? At multiples of what: 0: no. */
 static uint64_t loads_align(const k_program *g, uint64_t asked) {
+    const uint64_t a = 256ull << 10;            /* LIBRARY_ALIGNMENT (ldso/linux/cfi.h) */
     uint64_t span = UP(g->span);
-    if (asked <= span) return asked > span - PAGE ? PAGE : 0;
-    for (uint64_t a = PAGE; a <= 4ull << 20; a <<= 1) if (((span + a - 1) & ~(a - 1)) + a - 4096 == asked) return a;
-    return 0;
+    return ((span + a - 1) & ~(a - 1)) + a - 4096 == asked ? a : 0;
 }
 /* A place for asked bytes without rights that a loader wants for a library: where it starts (0: it is not one, or there is none); kept: the
  * library whose code is there already, up to tail the program's. */
 static uint64_t library_place(uint64_t asked, const k_program **kept, uint64_t *tail) {
     struct k_loads *l = loads();
     *kept = NULL;
+    if (l && l->meant) {                        /* the one thought of before did not come */
+        if (atomic_fetch_add(&lib_never, 1) < 12) k_say("%s[%d]: %s was thought to come next, but other memory was asked for", PROC->comm, PROC->pid, l->meant->path);
+        l->meant = NULL;
+    }
     if (!l || (!l->n && !l->last) || asked > 1ull << 30) return 0;
     const k_program *g = NULL; uint64_t a = 0, some = 0; int fits = 0;
     if (l->last && l->read) { if ((a = loads_align(l->last, asked))) g = l->last, atomic_fetch_add(&lib_read, 1); }
@@ -1044,7 +1066,8 @@ static uint64_t library_place(uint64_t asked, const k_program **kept, uint64_t *
         if (fits > 1 || l->many) g = NULL, atomic_fetch_add(&lib_unclear, 1); else atomic_fetch_add(&lib_only, 1);
     }
     uint64_t len = UP(asked), at = 0;
-    if (g && code_stays() && (at = take_kept(g, 0, UP(g->span), a))) {
+    if (g) l->meant = g, l->base = 0;
+    if (g && libraries_again() && code_stays() && (at = take_kept(g, 0, UP(g->span), a))) {
         uint64_t end = at + UP(g->span);
         atomic_fetch_add(&lib_kept, 1), atomic_fetch_add(&lib_kept_bytes, UP(g->code_size));
         if (end < at + len && !claim(end, at + len - end)) l->tail = end, l->tail_end = at + len, atomic_fetch_add(&lib_tails, 1);

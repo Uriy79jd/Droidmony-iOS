@@ -3,6 +3,8 @@
  * addresses without rights, ALIGN(length, 256 KB) + 256 KB - 4096, the library mapped into them at the first multiple of 256 KB with
  * MAP_FIXED, what is left over given back, and each part mapped again with its rights. Many programs do so at once and end at once.
  *   prog ROUNDS PROGRAMS READ
+ * READ 2: after that, each program asks for memory of its own right after a look at a library, as many addresses without rights as the library
+ * would need: they must be empty and writable, whatever was kept there (build 31 gave the library's code instead).
  * Each program checks at the end that every library's code is what its file holds and that its data can be written: a place given for
  * another library, or a neighbour taken away with what is left over, shows there. */
 #define _GNU_SOURCE
@@ -68,6 +70,15 @@ static int check(lib *l, int i) {
     }
     return 0;
 }
+static int stranger(lib *l, int i) {
+    char b[8192]; const unsigned long A = 256 << 10, room = UP(l->len, A) + A - 4096;
+    pread(l->fd, b, l->dyn_n < sizeof b ? l->dyn_n : sizeof b, (off_t)l->dyn);
+    char *t = mmap(NULL, room, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (t == MAP_FAILED) return bad("no memory of its own", i);
+    if (mprotect(t, room, PROT_READ | PROT_WRITE)) return bad("its own memory cannot be written", i);
+    for (unsigned long a = 0; a < room; a += 512) if (t[a]++) return bad("its own memory was not empty", i);
+    return munmap(t, room) ? bad("its own memory not given back", i) : 0;
+}
 static int child(int reads, int turn) {
     static lib l[LIBS * TIMES]; int n = 0;
     srand((unsigned)turn);
@@ -79,6 +90,7 @@ static int child(int reads, int turn) {
         n += LIBS;
     }
     for (int i = 0; i < n; i++) if (check(&l[i], i % LIBS)) return 1;
+    if (reads == 2) for (int i = 0; i < n; i++) if (stranger(&l[i], i % LIBS)) return 1;
     char c; (void)!write(4, "r", 1), (void)!read(3, &c, 1);
     for (int i = 0; i < n; i++) if (check(&l[i], i % LIBS)) return 1;
     return 0;

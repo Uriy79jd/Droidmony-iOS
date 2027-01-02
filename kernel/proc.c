@@ -362,6 +362,24 @@ void k_fault(k_thread *t, int sig, uint64_t address, int code) {
         char pc[300], lr[300], at[300];
         describe(t->proc, t->r.pc, pc, sizeof pc), describe(t->proc, t->r.x[30], lr, sizeof lr), describe(t->proc, address, at, sizeof at);
         k_say("fault: %s[%d/%d %s] signal %d (code %d) at %s, from %s, address %s", t->proc->comm, t->proc->pid, t->tid, t->name, sig, code, pc, lr, at);
+        /* what the program held (build 31: eight programs ended at the same null pointer inside the C library, and nothing said whose it was) */
+        static _Atomic int held;
+        if (atomic_fetch_add(&held, 1) < 24) {
+            char b[900]; int n = 0;
+            for (int i = 0; i < 30 && n < (int)sizeof b - 32; i++) n += snprintf(b + n, sizeof b - (size_t)n, " x%d=%llx", i, (unsigned long long)t->r.x[i]);
+            k_say("fault: %s[%d/%d] held%s sp=%llx", t->proc->comm, t->proc->pid, t->tid, b, (unsigned long long)t->r.sp);
+            /* who called whom: say_end says it too, but in lines that the report's log does not keep */
+            uint64_t fp = t->r.x[29]; n = 0; b[0] = 0;
+            for (int i = 0; i < 12 && fp && !(fp & 7) && n < (int)sizeof b - 200; i++) {
+                uint64_t f[2];
+                if (!k_copy(f, (void *)fp, 16) || !f[1]) break;
+                describe(t->proc, f[1], pc, sizeof pc);
+                n += snprintf(b + n, sizeof b - (size_t)n, " < %s", strrchr(pc, '/') ? strrchr(pc, '/') + 1 : pc);
+                if (f[0] <= fp) break;
+                fp = f[0];
+            }
+            if (n) k_say("fault: %s[%d/%d] called by%s", t->proc->comm, t->proc->pid, t->tid, b);
+        }
     }
     if (k_verbose > 1) say_end(t, sig, info);
     lock(&k_acts);

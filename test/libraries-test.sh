@@ -1,8 +1,11 @@
 #!/bin/bash
 # Libraries placed as HarmonyOS' loader does it, addresses first and the file into them with MAP_FIXED (build 31, kernel/mem.c library_place):
 # the code of programs that ended must be given again, and each library must be whole at the end (test/libraries/prog.c).
+#   (read and look with HARBOR_TEST_LIBRARIES=1: since build 32 only the tests give libraries their kept places, see kernel/mem.c)
 #   read: the loader reads the dynamic section right before, as OpenHarmony's does: which library it is for is known.
 #   look: it does not: only a library whose length no other has can be told, the others go to the code's share.
+#   stranger: memory of a program's own, as many addresses as a library it just looked at needs, must be its own (build 32); with
+#         HARBOR_TEST_LIBRARIES=1 it is not, as in build 31.
 #   old:  HARBOR_TEST_NO_LIBRARIES=1, as build 30: nothing is given again, the code kept grows with every round.
 #   test/libraries-test.sh RUN HMOS WORKDIR [ZIG]   (MUSL_LD as test/pages16-test.sh)
 set -uo pipefail
@@ -27,10 +30,14 @@ one() {   # NAME "ROUNDS PROGRAMS READ" [ENV..]: sets mb (kept), known, kept, wr
     [ "${wrong:-1}" = 0 ] || { echo "FAIL: $name: a place given for another library"; fails=$((fails + 1)); }
 }
 fails=0
-one read "8 12 1"; read_mb=$mb
+one read "8 12 1" HARBOR_TEST_LIBRARIES=1; read_mb=$mb
 [ "${known:-0}" = 1152 ] && [ "${kept:-0}" -ge 950 ] || { echo "FAIL: read: libraries' code was not given again"; fails=$((fails + 1)); }
-one look "8 12 0"
+one look "8 12 0" HARBOR_TEST_LIBRARIES=1
 [ "${only:-0}" -ge 300 ] && [ "${kept:-0}" -ge 250 ] || { echo "FAIL: look: those that can be told apart were not given again"; fails=$((fails + 1)); }
+one stranger "8 12 2"
+[ "${known:-0}" -ge 1152 ] && [ "${kept:-1}" = 0 ] || { echo "FAIL: stranger: kept places were given"; fails=$((fails + 1)); }
+before=$fails; one stranger31 "8 12 2" HARBOR_TEST_LIBRARIES=1
+[ $fails -gt $before ] && { fails=$before; echo "as build 31: the same memory was a library's code there (expected)"; } || { echo "FAIL: stranger31: the test does not show build 31's fault"; fails=$((fails + 1)); }
 one old "8 12 1" HARBOR_TEST_NO_LIBRARIES=1
 [ "${mb:-0}" -gt $((read_mb * 4)) ] && echo "as build 30: $mb MB of code kept after 8 rounds, now $read_mb MB" || { echo "FAIL: old: no difference ($mb and $read_mb MB)"; fails=$((fails + 1)); }
 [ $fails = 0 ] && echo "LIBRARIES TEST OK"
