@@ -18,6 +18,7 @@ struct call {
     work w; bthread *from; bproc *from_p; bproc *to_p; bthread *to; call *from_parent, *to_parent;
     buffer *b; uint32_t code, flags; uint64_t target_ptr, target_cookie; int pid; uint32_t uid; uint64_t token, first_token; bool reply;
     uint64_t sec;                           /* where the caller's SELinux context is in the buffer, for an object that asked (samgr) */
+    uint64_t since; char about[56];         /* for the report (harbor_waits): when it was made, and the interface it is for */
 };
 struct bthread { bthread *next, *next_waiting; bproc *p; k_thread *t; works todo; call *stack; bool waiting, looper, polls; uint32_t error; uint64_t caller_token, caller_first; int caller_pid; };
 struct bproc {
@@ -180,6 +181,85 @@ static void fail_call(call *c, uint32_t error, wakes *w) {     /* tell whoever w
     }
 }
 
+/* ---- who waits for whom (build 30, for the report) ----
+ * A page that stays white is most often a call that is not answered: the app's main thread waits for a service, which waits for another. Build
+ * 29's report could not tell. So every call that somebody waits for knows when it was made and for which interface, and the longest that were
+ * answered are kept: those of the apps on the way to the setup screen apart from all others. */
+typedef struct { char from[16], to[16], about[56]; uint32_t code; int n; uint64_t most; } slow_call;
+static slow_call slow[2][10];               /* with L held: [0] of the way to the setup screen, [1] of anybody */
+static void slow_add(const call *c, const bproc *to, uint64_t took) {
+    if (took < 300000000ull || !c->from) return;
+    const char *from = c->from->p->p->comm, *who = to->p->comm;
+    slow_call *t = slow[k_setup_path(from) ? 0 : 1], *at = NULL, *least = t;
+    for (int i = 0; i < 10 && !at; i++) {
+        if (t[i].n && t[i].code == c->code && !strncmp(t[i].from, from, 15) && !strncmp(t[i].to, who, 15) && !strcmp(t[i].about, c->about)) at = &t[i];
+        if (t[i].most < least->most) least = &t[i];
+    }
+    if (at) { at->n++, at->most = MAX(at->most, took); return; }
+    if (took <= least->most) return;
+    snprintf(least->from, 16, "%.15s", from), snprintf(least->to, 16, "%.15s", who), snprintf(least->about, sizeof least->about, "%s", c->about);
+    least->code = c->code, least->n = 1, least->most = took;
+}
+/* The interface a parcel is for: its first readable UTF-16 name. */
+static void subject(const uint8_t *x, uint64_t n, char *to, size_t room) {
+    size_t o = 0;
+    for (uint64_t i = 0; i + 1 < n && i < 200 && o < room - 1; i += 2) {
+        uint16_t c = (uint16_t)(x[i] | x[i + 1] << 8);
+        if (c > 32 && c < 127) to[o++] = (char)c; else if (o >= 6) break; else o = 0;
+    }
+    to[o >= 6 ? o : 0] = 0;
+}
+static const call *waits_on(const bthread *t) { return t->stack && t->stack->from == t ? t->stack : NULL; }
+static const call *thread_waits_on(const k_thread *k) {     /* by any of its files (/dev/binder, hwbinder) */
+    for (const bproc *p = procs; p; p = p->next) if (p->p == k->proc) for (const bthread *t = p->threads; t; t = t->next) if (t->t == k && waits_on(t)) return t->stack;
+    return NULL;
+}
+size_t harbor_waits(char *text, size_t room) {
+    size_t n = 0; uint64_t now = k_now(); *text = 0;
+    const call *top[16]; int found = 0, all = 0;
+    lock(&L);
+    for (bproc *p = procs; p; p = p->next) for (bthread *t = p->threads; t; t = t->next) {
+        const call *c = waits_on(t);
+        if (!c || now - c->since < 1000000000ull) continue;
+        all++;
+        int i = found < (int)LEN(top) ? found++ : (top[LEN(top) - 1]->since > c->since ? (int)LEN(top) - 1 : -1);
+        if (i < 0) continue;
+        for (; i && top[i - 1]->since > c->since; i--) top[i] = top[i - 1];
+        top[i] = c;
+    }
+    n += (size_t)snprintf(text + n, room - n, "%d threads have waited over 1 s for another program's answer%s\n", all, all > found ? ", the longest:" : found ? ":" : "");
+    for (int i = 0; i < found && n + 420 < room; i++) {
+        const call *c = top[i];
+        n += (size_t)snprintf(text + n, room - n, "%.15s[%d] %.15s: %.1f s for", c->from->p->p->comm, c->from->p->pid, c->from->t->name, (double)(now - c->since) / 1e9);
+        for (int deep = 0; c && deep < 4 && n + 220 < room; deep++) {
+            const bproc *to = c->to_p; const bthread *w = c->to;
+            n += (size_t)snprintf(text + n, room - n, "%s %.15s[%d] (%s %u)", deep ? ", which waits for" : "", to && to->p ? to->p->comm : "?", to ? to->pid : 0, *c->about ? c->about : "call", c->code);
+            if (!w) {
+                int threads = 0, idle = 0; if (to) for (bthread *t = to->threads; t; t = t->next) if (t->looper) threads++, idle += t->waiting;
+                n += (size_t)snprintf(text + n, room - n, ": not taken yet (%d of its %d threads for calls are free)", idle, threads);
+                break;
+            }
+            n += (size_t)snprintf(text + n, room - n, " on %.15s", w->t->name);
+            if (!(c = thread_waits_on(w->t))) n += (size_t)snprintf(text + n, room - n, ", which %s", w->t->asleep || w->t->dozing ? "sleeps in a call of the kernel's" : w->t->wants ? "waits for its turn among copies" : "is at work");
+            if (!c && n + 20 < room) n += (size_t)snprintf(text + n, room - n, " (%llu)", (unsigned long long)w->t->last_call);
+        }
+        if (n + 2 < room) text[n++] = '\n', text[n] = 0;
+    }
+    for (int k = 0; k < 2; k++) {
+        bool said = false; slow_call *t = slow[k]; bool done[10] = { 0 };
+        for (int i = 0; i < 10 && n + 200 < room; i++) {
+            int b = -1; for (int j = 0; j < 10; j++) if (t[j].n && !done[j] && (b < 0 || t[j].most > t[b].most)) b = j;
+            if (b < 0) break;
+            done[b] = true;
+            n += (size_t)snprintf(text + n, room - n, "%s%.15s to %.15s (%s %u): %.1f s%s", said ? "; " : k ? "The longest answers others waited for: " : "The longest answers the way to the setup screen waited for: ", t[b].from, t[b].to, *t[b].about ? t[b].about : "call", t[b].code,
+                                  (double)t[b].most / 1e9, t[b].n > 1 ? "" : " once");
+            said = true;
+        }
+        if (said && n + 2 < room) text[n++] = '\n', text[n] = 0;
+    }
+    unlock(&L);
+    return n;
+}
 /* HARBOR_WATCH: the calls of the watched program, with the interface they are for (the first UTF-16 name in OpenHarmony's parcel), and the
  * first word of each answer (most often the error code). */
 static void watch_call(const k_process *me, const bproc *to, const struct tr *d, uint64_t at, bool reply) {
@@ -214,6 +294,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
         if (!in || in->to != t) { refused("answers nothing", 0, p, NULL, d); t->error = error; unlock(&L); return 0; }
         t->stack = in->to_parent;
         tt = in->from;
+        slow_add(in, p, k_now() - in->since);
         if (!tt) { free(in); t->error = 0x7205; finish(&w); return 0; }
         to = tt->p;
     } else {
@@ -240,6 +321,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
     if (!b) k_say("binder: no room in %s[%d] for %llu bytes from %s[%d]", to->p->comm, to->pid, (unsigned long long)(data + offs), me->comm, me->pid);
     if (b && ok && k_trace_name && (!strncmp(k_trace_name, me->comm, 15) || (to->p && !strncmp(k_trace_name, to->p->comm, 15)))) watch_call(me, to, d, b->at, reply);
     c = calloc(1, sizeof *c);
+    c->since = k_now(); if (b && ok && !reply && !(d->flags & 1)) subject((const uint8_t *)b->at, d->data_n, c->about, sizeof c->about);
     c->code = d->code, c->flags = d->flags, c->pid = me->pid, c->uid = me->euid, c->reply = reply, c->from_p = p;
     c->token = kt->token, c->first_token = kt->first_token;
     if (b && label) c->sec = b->at + data + offs + ((extra + 7) & ~7ull), memcpy((void *)c->sec, me->ctx[0] ? me->ctx : "u:r:init:s0", label);
@@ -270,6 +352,7 @@ static int64_t send_call(bproc *p, bthread *t, const struct tr *d, bool reply, u
             } else { ref *q = ref_to(to, x); if (strong) ref_strong(q, 1, NULL, &w); else ref_weak(q, 1, NULL, &w); o->handle = q->handle, o->cookie = 0; }
         } else if (o->type == T_FD) {
             k_file *f = k_fd((int)(uint32_t)o->handle);
+            if (f) k_sock_given(f, to->p);
             int64_t fd = f && !to->dead ? k_fd_in(to->p, k_hold(f), true, 0) : -1;
             if (f) files = realloc(files, sizeof *files * (size_t)(nfiles + 1)), files[nfiles++] = f;
             if (fd < 0) NOT_OK("file", o->handle)

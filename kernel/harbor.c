@@ -64,8 +64,20 @@ void k_code_lost(k_process *p, const char *name, uint64_t at) {
 /* What apps (copies of appspawn running no program of their own) tell the log: the first 120 lines and the last 120, kept for the report, since
  * the middle of the log is cut out of a long one and an app's first words are what tell why it could not start. */
 static char app_first[120][240], app_last[120][240]; static int app_first_n, app_last_n; static k_lock app_l = K_LOCK_INIT;
+/* The setup guide's own lines apart from the other apps' (build 30): its first 70, and of its warnings and errors the last 90. */
+static char guide_first[70][300], guide_bad[90][300]; static int guide_first_n, guide_bad_n, guide_lines;
+static bool is_guide(const k_process *p) { return strstr(p->comm, "startupg") != NULL; }
 void k_app_said(const k_process *from, const char *line) {
-    (void)from;
+    if (is_guide(from)) {
+        char at[24]; snprintf(at, sizeof at, "[%.3f] ", (double)k_now() / 1e9);
+        const char *l = strstr(line, "] "); char level = l ? l[2] : 0;
+        lock(&app_l);
+        guide_lines++;
+        if (guide_first_n < (int)LEN(guide_first)) snprintf(guide_first[guide_first_n++], 300, "%s%s", at, line);
+        else if (level == 'W' || level == 'E' || level == 'F') snprintf(guide_bad[guide_bad_n++ % (int)LEN(guide_bad)], 300, "%s%s", at, line);
+        unlock(&app_l);
+        return;
+    }
     char t[24]; snprintf(t, sizeof t, "[%.3f] ", (double)k_now() / 1e9);
     lock(&app_l);
     if (app_first_n < 120) snprintf(app_first[app_first_n++], 240, "%s%s", t, line);
@@ -80,6 +92,35 @@ void harbor_app_log(char *text, size_t room) {
     for (int i = app_last_n > 120 ? app_last_n - 120 : 0; i < app_last_n && at < room; i++) at += (size_t)snprintf(text + at, room - at, "%s\n", app_last[i % 120]);
     unlock(&app_l);
     if (!app_first_n) snprintf(text, room, "nothing\n");
+}
+size_t harbor_guide(char *text, size_t room) {
+    size_t n = 0; uint64_t now = k_now(); *text = 0; bool any = false;
+    lock(&k_tasks);
+    for (k_process *p = k_processes; p; p = p->next) {
+        if (p->zombie || !is_guide(p)) continue;
+        any = true;
+        uint64_t used = 0; int run = 0; for (k_thread *t = p->threads; t; t = t->next) used += t->used, run += !t->asleep && !t->dozing;
+        n += (size_t)snprintf(text + n, room - n, "%.15s[%d] runs for %.1f s, %s, %d threads (%d at work now), %.1f s of processor time\n", p->comm, p->pid, (double)(now - p->started) / 1e9,
+                              p->cold_app ? "a program of its own" : "a copy of appspawn", p->nthreads, run, (double)used / 1e9);
+        uint64_t below = ~0ull;
+        for (int i = 0; i < 9 && n + 160 < room; i++) {       /* its first thread, then the busiest */
+            k_thread *b = NULL;
+            for (k_thread *t = p->threads; t; t = t->next) { if (!i ? t->tid == p->pid : t->tid != p->pid && t->used < below && (!b || t->used > b->used)) b = t; }
+            if (!b) { if (!i) continue; break; }
+            if (i) below = b->used;
+            n += (size_t)snprintf(text + n, room - n, "  %.15s: %.2f s used, %s%s %llu\n", b->name, (double)b->used / 1e9, b->wants ? "waits for its turn, " : "", b->asleep || b->dozing ? "sleeps in call" : b->in_kernel ? "in call" : "at work, its last call was", (unsigned long long)b->last_call);
+        }
+    }
+    unlock(&k_tasks);
+    if (!any) n += (size_t)snprintf(text + n, room - n, "the setup guide does not run now\n");
+    lock(&app_l);
+    if (n < room) n += (size_t)snprintf(text + n, room - n, "It told the log %d lines%s\n", guide_lines, guide_lines ? "; the first:" : "");
+    for (int i = 0; i < guide_first_n && n + 310 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s\n", guide_first[i]);
+    int k = (int)LEN(guide_bad);
+    if (guide_bad_n && n + 310 < room) n += (size_t)snprintf(text + n, room - n, "its last warnings and errors (%d in all):\n", guide_bad_n);
+    for (int i = guide_bad_n > k ? guide_bad_n - k : 0; i < guide_bad_n && n + 310 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s\n", guide_bad[i % k]);
+    unlock(&app_l);
+    return MIN(n, room - 1);
 }
 void harbor_refused(char *text, size_t room) {
     size_t at = 0; *text = 0;
@@ -143,6 +184,7 @@ bool harbor_init(const char *system, const char *root, harbor_output o, void *us
     k_rooms_keep();
     if (!k_files_init(system, root)) { snprintf(why, room, "The system's files are not complete."); return false; }
     if (!k_port_packs(system)) { snprintf(why, room, "The system's programs could not be opened."); return false; }
+    k_rooms_grow();                         /* after the packs: they need some GB of addresses in one piece each */
     k_port_images("packs loaded");
     droidmony_identity(system);
     droidmony_chip(root);

@@ -5,6 +5,7 @@
 # request into a shared file and execs appspawn -mode app_cold) must work under Harbor.
 #   build 26: "cold boot SET" for the app, the native request unchanged, COLD START OK; after three cold starts that end at once (status 3)
 #   the next request is left as it was; HARBOR_WARM_APPS=1 and the build-25 kernel: not set.
+#   build 30: the setup guide still starts on its own after them.
 #   build 27: with Harbor's own place short (HARBOR_TEST_ARENA_FREE_MB=1024) only the apps on the way to the setup screen are flagged.
 #   test/coldstart-test.sh RUN HMOS WORKDIR [ZIG] [OLD_RUN]
 set -uo pipefail
@@ -27,6 +28,7 @@ grep -q "OTHER REQUEST UNCHANGED" "$t/out-new.txt" || { echo "FAIL: a native pro
 grep -q "COLD CHILD pid [0-9]*: request read" "$t/out-new.txt" && grep -q "COLD START OK" "$t/out-new.txt" || { echo "FAIL: the cold start itself did not work under Harbor"; fails=$((fails + 1)); }
 grep -q "fail.app2 type 0: flags 0x41" "$t/out-new.txt" && grep -q "fail.app4 type 0: flags 0x41" "$t/out-new.txt" && grep -q "fail.app5 type 0: flags 0x40, cold boot not set" "$t/out-new.txt" \
     || { echo "FAIL: after three apps started on their own ended at once, the next one was still started on its own"; fails=$((fails + 1)); }
+grep -q "com.huawei.hmos.hwstartupguide type 0: flags 0x41, cold boot SET" "$t/out-new.txt" || { echo "FAIL: the setup guide did not start on its own after three other apps had ended early"; fails=$((fails + 1)); }
 one "$run" warm HARBOR_WARM_APPS=1
 grep -q "NO COLD START" "$t/out-warm.txt" || { echo "FAIL: HARBOR_WARM_APPS=1 still set the flag"; fails=$((fails + 1)); }
 if [ -n "$old" ]; then

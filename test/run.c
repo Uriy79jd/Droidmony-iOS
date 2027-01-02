@@ -201,6 +201,11 @@ int main(int argc, char **argv) {
         int maps = 0; FILE *mf = fopen("/proc/self/maps", "r"); if (mf) { int ch; while ((ch = getc(mf)) != EOF) maps += ch == 10; fclose(mf); }
         harbor_code_places(text, sizeof text); printf("==== host mappings %d; %s\n", maps, text);
     }
+    if (getenv("HARBOR_SAY_NAMES")) { harbor_names_asked(text, sizeof text); printf("==== names: %s\n", text); }      /* test/walks-test.sh */
+    if (getenv("HARBOR_SAY_WAITS")) {       /* test/whowaits-test.sh: what the app's report says of the setup guide and of who waits for whom */
+        harbor_guide(text, sizeof text); printf("==== the setup guide: %s", text);
+        harbor_waits(text, sizeof text); printf("==== who waits: %s", text);
+    }
     fflush(stdout);
     harbor_missing(text, sizeof text);
     if (*text && (getenv("HARBOR_VERBOSE") || !strcmp(argv[i], "boot"))) fprintf(stderr, "==== not there:\n%s", text);

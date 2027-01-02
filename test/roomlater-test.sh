@@ -4,6 +4,7 @@
 # process gets an address-space limit (prlimit RLIMIT_AS) of what it has plus 64 MB at READY, when the arena's free room is in 768 MB pieces.
 #   build 25: SMALL: got 512 of 512, and the host has >= 256 MB of room left after it; build 24 (OLD_RUN): fewer (ENOMEM: it gave the arena
 #   up only by whole GBs) and about no room left for the host.
+# (Build 30 places programs in the arena from the start where it could be made greater: HARBOR_TEST_ARENA_LAST=1 is the order without that.)
 #   test/roomlater-test.sh RUN HMOS WORKDIR [ZIG] [OLD_RUN]   (MUSL_LD as test/pages16-test.sh)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); run=$1; hmos=$2; t=$3; zig=${4:-zig}; old=${5:-}
@@ -15,7 +16,7 @@ DROIDMONY_PARA="$here/firmware/droidmony.para" "$hmos" --linux "$t/tree" "$t/sys
 one() {   # KERNEL NAME: prints the small count and the host's room after it
     local k=$1 name=$2 i
     rm -rf "$t/root"; mkdir -p "$t/root"
-    env HARBOR_HOST_PAGE=16384 HARBOR_NO_JIT=1 HARBOR_IOS_CODE=1 "$k" "$t/sys" "$t/root" /system/bin/prog > "$t/out-$name.txt" 2>&1 &
+    env HARBOR_HOST_PAGE=16384 HARBOR_NO_JIT=1 HARBOR_IOS_CODE=1 HARBOR_TEST_ARENA_LAST=1 "$k" "$t/sys" "$t/root" /system/bin/prog > "$t/out-$name.txt" 2>&1 &
     local pid=$!
     for i in $(seq 1 600); do grep -q READY "$t/out-$name.txt" 2>/dev/null && break; sleep 0.05; done
     local vm=$(awk '/^VmSize/ {print $2}' /proc/$pid/status) lim

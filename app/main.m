@@ -113,7 +113,9 @@ static bool worth_keeping(const char *s, size_t n) {
                                          /* build 19: the way to the setup screen, milestones as they are set, jumps Harbor stopped, load timeouts */
                                          "setup path: ", " kernel: fault: ", "key: bootevent.", "SystemSetParameter name bootevent.", "is not code of the program", "returns from a signal to", "load timeout",
                                          /* build 22: Harbor's own stacks (kernel/host.c), the screen HarmonyOS was told, forks refused */
-                                         "saved registers", "host stacks", "host thread ", "is Harbor's own", "screen for HarmonyOS", "it cannot be put aside" };
+                                         "saved registers", "host stacks", "host thread ", "is Harbor's own", "screen for HarmonyOS", "it cannot be put aside",
+                                         /* build 30: Harbor's own place as it is made, how apps were started or put off, a system service's fork tried again, pages that did not come in time */
+                                         "Harbor's own place: ", " kernel: appspawn: ", "its fork went on", "LIFECYCLE_TIMEOUT", "LIFECYCLE_HALF_TIMEOUT", "THREAD_BLOCK" };
     for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (memmem(s, n, marks[i], strlen(marks[i]))) return true;
     return false;
 }
@@ -257,6 +259,21 @@ static NSString *middle_cut(NSString *t, NSUInteger room) {
 }
 
 static _Atomic uint64_t pictures; static CFAbsoluteTime last_picture; static int last_lit = -1;      /* of 100 points of the last picture, how many were not black */
+/* Build 30: a white page is a picture like any other, so build 29's report could not tell "HarmonyOS draws the same empty page" from "the guide
+ * has drawn". Of the same 100 points: how many have the most frequent colour, which one, since when it is that one, and the last picture that
+ * showed more than one plain colour. A page counts as plain from 92 of 100 on (a status bar takes up to 5). */
+static int plain_n; static uint32_t plain_colour; static CFAbsoluteTime plain_since, drawn_last; static uint64_t drawn_pictures;
+static void look_plain(const uint32_t *of, int n, uint64_t number) {
+    int best = 0; uint32_t colour = 0;
+    for (int i = 0; i < n; i++) { int k = 0; for (int j = 0; j < n; j++) k += of[j] == of[i]; if (k > best) best = k, colour = of[i]; }
+    bool was = plain_n >= 92, is = best >= 92; CFAbsoluteTime t = CFAbsoluteTimeGetCurrent(); static int said;
+    if (is && (!was || colour != plain_colour)) plain_since = t;
+    if (!is) drawn_last = t, drawn_pictures++;
+    if ((is != was || (is && colour != plain_colour)) && said++ < 40)
+        say(is ? [NSString stringWithFormat:@"harbor: picture %llu is one plain colour, #%06x (%d of 100 points)", (unsigned long long)number, colour, best]
+               : [NSString stringWithFormat:@"harbor: picture %llu shows more than one plain colour", (unsigned long long)number]);
+    plain_n = best, plain_colour = colour;
+}
 static char busy[24][400]; static int busy_at;
 /* How things stand. Programs wait while the kernel is asked, so this is done every ten seconds and for a report, and not on the slow cores. */
 static void note(void) {
@@ -266,10 +283,11 @@ static void note(void) {
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
-    static char places[4500], storage[700]; harbor_code_places(places, 400), harbor_storage(storage, sizeof storage);
-    { size_t k = strlen(places); places[k++] = ';', places[k++] = ' '; harbor_great_places(places + k, 2200 - k); }
+    static char places[11000], storage[700], guide[52000], waits[9000]; harbor_code_places(places, 900), harbor_storage(storage, sizeof storage);
+    harbor_guide(guide, sizeof guide), harbor_waits(waits, sizeof waits);       /* build 30 */
+    { size_t k = strlen(places); places[k++] = ';', places[k++] = ' '; harbor_great_places(places + k, 4000); }
     /* build 26: appspawn's apps (cold start or copies taking turns) and touches, each on a line of its own */
-    { size_t k = strlen(places); places[k++] = '\n'; harbor_spawn_state(places + k, 600);
+    { size_t k = strlen(places); places[k++] = '\n'; harbor_spawn_state(places + k, 2000);
       k = strlen(places); places[k++] = '\n'; harbor_share_state(places + k, 500);
       k = strlen(places); places[k++] = '\n'; harbor_touch_state(places + k, 900);
       k = strlen(places); places[k++] = '\n'; harbor_gone_peers(places + k, sizeof places - k - 1); }     /* build 27 */
@@ -280,9 +298,14 @@ static void note(void) {
     for (int i = 0; i < 24; i++) { const char *b = busy[(busy_at + i) % 24]; if (*b) w += (size_t)snprintf(who + w, sizeof who - w, "%s\n", b); }
     double took = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1e6;
     double drawn[3]; harbor_drawing(drawn);
-    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; %s; %s; asking for this took %.0f ms\n\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT), and code that could not be placed again (its process ended)\n%s\nPrograms that ended at once (copies by fork with no program of their own, as appspawn's apps, ended within 3 s)\n%s\nWhat apps said (copies of appspawn: the first and the last lines)\n%s\nAsked for but not there\n%s",
-             CFAbsoluteTimeGetCurrent() - began, harbor_running(), (unsigned long long)pictures, CFAbsoluteTimeGetCurrent() - last_picture, drawn[0], drawn[1], drawn[2], (unsigned long long)v.phys_footprint >> 20, os_proc_available_memory() >> 20, (unsigned long long)m[0] >> 20, (unsigned long long)m[1] >> 20,
-             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, places, storage, took, who, sampled, uses, list, refused, shorts, apps, missing);
+    CFAbsoluteTime t = CFAbsoluteTimeGetCurrent(); char shows[300];
+    if (!pictures) snprintf(shows, sizeof shows, "HarmonyOS has drawn nothing yet");
+    else if (plain_n >= 92) { int k = snprintf(shows, sizeof shows, "the last picture is one plain colour, #%06x (%d of 100 points), and so it has been for %.0f s", plain_colour, plain_n, t - plain_since);
+                              if (drawn_pictures) snprintf(shows + k, sizeof shows - (size_t)k, "; %llu pictures before showed more, the last %.0f s ago", (unsigned long long)drawn_pictures, t - drawn_last); else snprintf(shows + k, sizeof shows - (size_t)k, "; none has ever shown more"); }
+    else snprintf(shows, sizeof shows, "the last picture shows more than one plain colour (%d of 100 points have the same)", plain_n);
+    snprintf(next, sizeof next, "after %.0f s: %d programs; %llu pictures shown, the last one %.1f s ago; %s; the graphics chip took %.1f ms for each lately, %.0f ms at most, with %.1f ms between them while something moved; memory used %llu MB, still allowed %zu MB; address space %llu MB for programs (code %llu, closed %llu, writable %llu), %llu MB in all, largest possible address %#llx; %s; %s; asking for this took %.0f ms\n\nThe setup guide\n%s\nWho waits for whom\n%s\nWho used the processor\n%s\nWhat it did while something moved, in shares of one core\n%s\n%s\nPrograms\n%s\nRefused to run (unconverted code, no JIT), and code that could not be placed again (its process ended)\n%s\nPrograms that ended at once (copies by fork with no program of their own, as appspawn's apps, ended within 3 s)\n%s\nWhat apps said (copies of appspawn: the first and the last lines)\n%s\nAsked for but not there\n%s",
+             CFAbsoluteTimeGetCurrent() - began, harbor_running(), (unsigned long long)pictures, CFAbsoluteTimeGetCurrent() - last_picture, shows, drawn[0], drawn[1], drawn[2], (unsigned long long)v.phys_footprint >> 20, os_proc_available_memory() >> 20, (unsigned long long)m[0] >> 20, (unsigned long long)m[1] >> 20,
+             (unsigned long long)m[2] >> 20, (unsigned long long)m[3] >> 20, (unsigned long long)v.virtual_size >> 20, (unsigned long long)v.max_address, places, storage, took, guide, waits, who, sampled, uses, list, refused, shorts, apps, missing);
     memcpy(now->notes, next, sizeof next);
     os_unfair_lock_unlock(&one);
 }
@@ -434,9 +457,9 @@ DROIDMONY_CLASS(Screen) @interface Screen : UIView
     /* Build 12 showed 2 pictures in 5 minutes and Ren saw black: each of the first 12 pictures, then every 600th, goes into the log with how
      * much of it is not black (100 points looked at) and whether the start animation still covers it. */
     if (f.pixels && f.width >= 20 && f.height >= 20) {
-        int lit = 0;
-        for (int y = f.height / 20; y < f.height; y += f.height / 10) for (int x = f.width / 20; x < f.width; x += f.width / 10) if (*(const uint32_t *)((const char *)f.pixels + y * f.stride + x * 4) & 0xFFFFFF) lit++;
-        last_lit = lit;
+        int lit = 0, points = 0; uint32_t of[121];
+        for (int y = f.height / 20; y < f.height; y += f.height / 10) for (int x = f.width / 20; x < f.width; x += f.width / 10) { uint32_t v = *(const uint32_t *)((const char *)f.pixels + y * f.stride + x * 4) & 0xFFFFFF; if (v) lit++; if (points < 121) of[points++] = f.swapped ? (v & 0xFF00) | v >> 16 | (v & 0xFF) << 16 : v; }
+        last_lit = lit; look_plain(of, points, f.number);
         if (f.number <= 12 || f.number % 600 == 0) say([NSString stringWithFormat:@"harbor: picture %llu from HarmonyOS, %dx%d, %d of 100 points not black%@", (unsigned long long)f.number, f.width, f.height, lit, self.alive || lit ? @"" : @" (the start animation stays until one is not black)"]);
     }
     /* Whether HarmonyOS has drawn: looked at closely (every 4th row and column), as its boot animation is a thin logo in the middle of black,

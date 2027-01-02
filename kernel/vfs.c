@@ -160,6 +160,56 @@ static bool real_name(k_names *ns, const char *seen, char out[NAME]) {
 /* ---- walking ---- */
 typedef struct { char seen[NAME], real[NAME]; char kind; node *stock; struct l_stat st; bool ro; } k_place;     /* kind 0: not there, but its folder is */
 
+/* ---- what the host was asked already (build 30) ----
+ * Every name is walked from the root, and each folder on the way cost an lstat and a getxattr of iOS', the last place of a folder both twice.
+ * Build 29 on the iPhone: hiview, which looks through its folders again and again, used most of its processor time there, and more than any
+ * other program had. Two things are remembered:
+ *   folders on the way: this name was a folder, so it need not be asked again. Only Harbor changes these files; a folder that is removed or
+ *     renamed (folders_changed) makes all of them forgotten. What is at the last place is always asked.
+ *   the owner and mode of a file (an attribute of ours): by the file's number and when it last changed (setxattr counts as a change), and only
+ *     once that is over a second ago, as a host's clock for it may stand still for some milliseconds. */
+enum { FOLDERS = 4096, FOLDER_NAME = 116, OWNERS = 8192 };
+static struct { uint64_t gen; char name[FOLDER_NAME]; } *folders; static _Atomic uint64_t folders_gen = 1; static k_lock folders_l[16];
+typedef struct { uint64_t ino; int64_t s, ns; k_attr a; bool have, set; } owner; static owner *owners; static k_lock owners_l[16];
+static _Atomic uint64_t host_asked, host_spared;        /* (test/walks-test.sh) */
+static void folders_changed(void) { atomic_fetch_add(&folders_gen, 1); }
+static void remembers(void) { folders = calloc(FOLDERS, sizeof *folders), owners = calloc(OWNERS, sizeof *owners); for (int i = 0; i < 16; i++) folders_l[i] = owners_l[i] = (k_lock)K_LOCK_INIT; }
+static bool folder_known(const char *r, size_t n) {
+    if (!folders || n >= FOLDER_NAME) return false;
+    uint32_t i = hash(r, n) % FOLDERS;
+    lock(&folders_l[i % 16]);
+    bool yes = folders[i].gen == atomic_load(&folders_gen) && !memcmp(folders[i].name, r, n + 1);
+    unlock(&folders_l[i % 16]);
+    return yes;
+}
+static void folder_keep(const char *r, size_t n, uint64_t gen) {    /* gen: from before the host was asked */
+    if (!folders || n >= FOLDER_NAME) return;
+    uint32_t i = hash(r, n) % FOLDERS;
+    lock(&folders_l[i % 16]);
+    folders[i].gen = gen, memcpy(folders[i].name, r, n + 1);
+    unlock(&folders_l[i % 16]);
+}
+static void owner_changed(uint64_t ino) {                  /* (also where a host would not count setxattr as a change) */
+    if (!owners) return;
+    owner *o = &owners[ino * 0x9E3779B97F4A7C15ull >> 51]; k_lock *l = &owners_l[(o - owners) % 16];
+    lock(l); if (o->ino == ino) o->set = false; unlock(l);
+}
+static bool owner_of(const char *h, const struct stat *s, k_attr *a) {
+    owner *o = owners ? &owners[(uint64_t)s->st_ino * 0x9E3779B97F4A7C15ull >> 51] : NULL; k_lock *l = o ? &owners_l[(o - owners) % 16] : NULL;
+    int64_t at = CTIME(s).tv_sec, ns = CTIME(s).tv_nsec;
+    if (o) {
+        lock(l);
+        bool yes = o->set && o->ino == (uint64_t)s->st_ino && o->s == at && o->ns == ns, have = o->have; if (yes) *a = o->a;
+        unlock(l);
+        if (yes) { atomic_fetch_add(&host_spared, 1); return have; }
+    }
+    atomic_fetch_add(&host_asked, 1);
+    bool have = GETX(h, OURS, a, sizeof *a) == sizeof *a;
+    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+    if (o && now.tv_sec > at + 1) { lock(l); *o = (owner){ (uint64_t)s->st_ino, at, ns, *a, have, true }; if (!have) memset(&o->a, 0, sizeof o->a); unlock(l); }
+    return have;
+}
+
 static int look(k_place *p, bool want) {        /* what is at p->real */
     p->kind = 0, p->stock = NULL;
     const char *r = p->real;
@@ -182,11 +232,15 @@ static int look(k_place *p, bool want) {        /* what is at p->real */
             p->st = (struct l_stat){ .dev = 5, .ino = 50 + major * 256 + minor, .mode = 020666, .nlink = 1, .rdev = major << 8 | minor, .blksize = 4096 };
             return 0;
         }
-        char h[NAME * 2]; struct stat s; k_attr a;
+        char h[NAME * 2]; struct stat s; k_attr a; size_t rn = strlen(r);
+        if (!want && folder_known(r, rn)) { p->kind = 'D', p->st.mode = 040755; atomic_fetch_add(&host_spared, 2); return 0; }
+        uint64_t gen = atomic_load(&folders_gen);
+        if (host_path(r, h)) atomic_fetch_add(&host_asked, 1);
         if (host_path(r, h) && !lstat(h, &s)) {
-            bool have = !S_ISLNK(s.st_mode) && GETX(h, OURS, &a, sizeof a) == sizeof a;
+            bool have = want && !S_ISLNK(s.st_mode) && owner_of(h, &s, &a);
             host_stat(&s, have ? &a : NULL, &p->st);
             p->kind = S_ISDIR(s.st_mode) ? 'D' : S_ISLNK(s.st_mode) ? 'L' : 'F';
+            if (p->kind == 'D') folder_keep(r, rn, gen);
             return 0;
         }
     }
@@ -214,11 +268,11 @@ static int64_t walk(k_names *ns, const char *from, const char *name, bool follow
     strcpy(rest, name);
     char *s = rest;
     p->kind = 'D';
-    bool must_be_dir = false;
+    bool must_be_dir = false, whole = false;       /* whole: p is already as the last place was found */
     for (;;) {
         while (*s == '/') s++, must_be_dir = true;
         if (!*s) break;
-        must_be_dir = false;
+        must_be_dir = whole = false;
         char *e = s + strcspn(s, "/"); size_t n = (size_t)(e - s);
         bool last = !e[strspn(e, "/")];
         if (p->kind && p->kind != 'D') return -L_ENOTDIR;
@@ -229,7 +283,8 @@ static int64_t walk(k_names *ns, const char *from, const char *name, bool follow
         if (l + n + 2 > NAME) return -L_ENAMETOOLONG;
         p->seen[l] = '/', memcpy(p->seen + l + 1, s, n), p->seen[l + 1 + n] = 0;
         p->ro = real_name(ns, p->seen, p->real);
-        if (look(p, last) < 0) { if (!last) return -L_ENOENT; s = e; continue; }
+        if (look(p, last) < 0) { if (!last) return -L_ENOENT; s = e, whole = true; continue; }
+        whole = last;
         if (p->kind == 'L' && (!last || follow || *e == '/')) {
             char to[NAME];
             if (++links > 40) return -L_ELOOP;
@@ -243,14 +298,14 @@ static int64_t walk(k_names *ns, const char *from, const char *name, bool follow
             p->seen[l] = 0;
             if (*to == '/') p->seen[0] = 0;
             strcpy(rest, again), s = rest;
-            p->kind = 'D';
+            p->kind = 'D', whole = false;
             continue;
         }
         s = e;
     }
     if (!*p->seen) strcpy(p->seen, "/");
     p->ro = real_name(ns, p->seen, p->real);
-    if (p->kind == 'D' || !p->kind) { int r = look(p, true); if (r < 0 && must_be_dir) p->kind = 0; }
+    if (!whole && (p->kind == 'D' || !p->kind)) { int r = look(p, true); if (r < 0 && must_be_dir) p->kind = 0; }
     if (must_be_dir && p->kind && p->kind != 'D') return -L_ENOTDIR;
     return 0;
 }
@@ -655,6 +710,7 @@ static int64_t remove_place(k_place *p, bool dir) {
     if (dir != (p->kind == 'D')) return dir ? -L_ENOTDIR : -L_EISDIR;
     char h[NAME * 2]; host_path(p->real, h);
     if (dir ? rmdir(h) : unlink(h)) return errno == EEXIST ? -L_ENOTEMPTY : k_errno(errno);
+    if (dir) folders_changed();
     k_notify(p->real, IN_L_DELETE | (dir ? IN_L_ISDIR : 0), 0);
     k_notify(p->real, IN_L_DELETE_SELF, 0);
     return 0;
@@ -677,6 +733,7 @@ static int64_t change_attr(k_place *p, const uint32_t *mode, const uint32_t *uid
         if (!lstat(h, &hs) && (S_ISSOCK(hs.st_mode) || S_ISFIFO(hs.st_mode))) return 0;
         return k_errno(errno);
     }
+    if (!p->stock) owner_changed(p->st.ino);
     k_notify(p->real, IN_L_ATTRIB, 0);
     return 0;
 }
@@ -920,10 +977,12 @@ static int64_t rename_places(k_place *a, k_place *b, uint64_t flags) {
     make_parents(b->real);
     if (flags & 2) {
         char t[NAME * 2 + 16]; snprintf(t, sizeof t, "%s.swap%d", g, k_self()->tid);
-        if (rename(g, t) || rename(h, g) || rename(t, h)) return k_errno(errno);
-        return 0;
+        bool bad = rename(g, t) || rename(h, g) || rename(t, h); int why = errno;
+        folders_changed();
+        return bad ? k_errno(why) : 0;
     }
     if (rename(h, g)) return errno == EEXIST ? -L_ENOTEMPTY : k_errno(errno);
+    if (a->kind == 'D' || b->kind == 'D') folders_changed();
     static _Atomic uint32_t cookie;
     uint32_t c = atomic_fetch_add(&cookie, 1) + 1, d = a->kind == 'D' ? IN_L_ISDIR : 0;
     k_notify(a->real, IN_L_MOVED_FROM | d, c), k_notify(b->real, IN_L_MOVED_TO | d, c);
@@ -1188,8 +1247,11 @@ bool k_files_init(const char *system, const char *root) {
     for (size_t i = 0; i < LEN(links); i++) put(links[i][0], 'L')->link = strdup(links[i][1]);
     static const char *const gone[] = { "/.mounts", "/dev", "/mnt", "/run", "/tmp", "/storage", "/config", "/var" };
     for (size_t i = 0; i < LEN(gone); i++) { snprintf(p, sizeof p, "%s%s", k_root, gone[i]); clear(p); }
+    remembers();
     return find("/system/bin/init") != NULL;
 }
+/* How often the host was asked about a name, and how often that was spared (build 30, test/walks-test.sh). */
+void harbor_names_asked(char *text, size_t room) { snprintf(text, room, "asked the host about names %llu times, spared %llu", (unsigned long long)atomic_load(&host_asked), (unsigned long long)atomic_load(&host_spared)); }
 
 /* A file of the system as delivered that the app brings itself, newer than the one laid out when HarmonyOS was installed (build 18: Harbor's
  * settings, firmware/droidmony.para, which the installer copied once; an update of the app could not change them without installing again).

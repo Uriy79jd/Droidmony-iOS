@@ -357,7 +357,7 @@ static int64_t note_write(k_file *f, const void *p, uint64_t n, int64_t at) {
     else if (is(r, "oom_score_adj")) snprintf(q->oom, sizeof q->oom, "%s", b);
     else if (is(r, "attr/current")) { if (b[0]) snprintf(q->ctx, sizeof q->ctx, "%s", b); }
     else if (is(r, "attr/exec")) snprintf(q->exec_ctx, sizeof q->exec_ctx, "%s", b);
-    else if (is(r, "comm")) { if (t) snprintf(t->name, 16, "%s", b); if (!t || t->tid == q->pid) snprintf(q->comm, 16, "%s", b); }
+    else if (is(r, "comm")) { if (t) snprintf(t->name, 16, "%s", b); if (!t || t->tid == q->pid) { snprintf(q->comm, 16, "%s", b); q->vital = k_vital(q->comm); } }
     unlock(&k_tasks);
     return e;
 }

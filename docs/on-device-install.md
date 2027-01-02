@@ -215,6 +215,10 @@ Still left plain (not runnable, three of 8220): `assembled_advanced_ets_abc.an` 
 ahead-of-time files whose writable part starts inside the last 4 KiB of code) and `libqoe_wifi.so` ("IndexError: out of range"). Not looked
 at further: none of them is needed to boot.
 
+Whether ArkTS needs the two `.an` files (asked after build 29): going by OpenHarmony's public source of the runtime, no. When it opens
+`x.abc` it looks for `x.an` beside it (`FileManager::TryLoadAnFileForLocation`, static_core/runtime/file_manager.cpp); one that is not there
+or cannot be loaded is a line in the log, and the bytecode of `x.abc` runs without it, slower. HUAWEI's own build of it was not checked.
+
 ## The first boot on the iPhone (build 8, 2026-12-31) and what the report keeps since build 9
 
 Build 8 installed HarmonyOS (552 s) and booted it on the iPhone 16: toybox, init, ~140 programs, bootevents param_watcher, samgr, hdf_devmgr,

@@ -54,7 +54,7 @@ static int64_t prctl_call(k_thread *t, const uint64_t *a) {
     case 1: p->parent_dies = (int)a[1]; return 0;
     case 2: *(int *)a[1] = p->parent_dies; return 0;
     case 3: return 1;
-    case 15: { char n[16] = { 0 }; for (int i = 0; i < 15 && (n[i] = ((char *)a[1])[i]); i++) { } memcpy(t->name, n, 16); if (t->tid == p->pid) { if (k_setup_path(n) && !k_setup_path(p->comm)) k_say("setup path: %.16s[%d] started (a copy of %.16s, uid %u)", n, p->pid, p->born, p->uid); memcpy(p->comm, n, 16); } return 0; }
+    case 15: { char n[16] = { 0 }; for (int i = 0; i < 15 && (n[i] = ((char *)a[1])[i]); i++) { } memcpy(t->name, n, 16); if (t->tid == p->pid) { if (k_setup_path(n) && !k_setup_path(p->comm)) k_say("setup path: %.16s[%d] started (a copy of %.16s, uid %u)", n, p->pid, p->born, p->uid); memcpy(p->comm, n, 16); p->vital = k_vital(n); } return 0; }
     case 16: memcpy((void *)a[1], t->name, 16); return 0;
     case 23: return a[1] <= 40 ? 1 : -L_EINVAL;
     case 21: case 39: case 7: case 27: case 37: return 0;

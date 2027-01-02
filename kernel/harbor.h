@@ -38,6 +38,9 @@ void harbor_uses(char *text, size_t room);
 void harbor_code_places(char *text, size_t room);
 void harbor_great_places(char *text, size_t room);   /* the place for great reservations (mem.c) */
 void harbor_storage(char *text, size_t room);      /* what HarmonyOS wrote to storage in this run, by folder (vfs.c) */  /* code no program has any more, kept for the next (mem.c) */  /* what the address space goes to */
+void harbor_names_asked(char *text, size_t room);    /* lstat and getxattr for names, asked and spared (vfs.c) */
+size_t harbor_waits(char *text, size_t room);        /* who waits for whom through binder, and the longest answers (binder.c) */
+size_t harbor_guide(char *text, size_t room);        /* the setup guide: its threads, and what it told the log (harbor.c) */
 void harbor_refused(char *text, size_t room);        /* memory to run code that no signed pack holds, refused (kernel/mem.c) */
 void harbor_short_lives(char *text, size_t room);    /* copies (apps from appspawn) that ended within 3 s: names, counts, their last calls (kernel/proc.c) */
 void harbor_app_log(char *text, size_t room);        /* what apps said to the log: the first and the last lines (kernel/harbor.c) */

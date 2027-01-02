@@ -22,6 +22,9 @@ struct sock {
     int domain, proto;
     int readers, writers;                   /* a pipe with a name */
     sock *next_bound;
+    /* for the report (harbor_gone_peers): whom a passed end was given to (binder), who let go of it, how and when; whether its other end was told */
+    int given_pid, shut_pid; char given[16], shut[16]; const char *shut_how; uint64_t shut_at; _Atomic bool hup_seen;
+    uint64_t swallow; uint8_t swallow_head[276];         /* a request to appspawn that Harbor answers itself (spawn_taken), and its header */
 };
 static k_lock bound_l = K_LOCK_INIT; static sock *bound;
 /* msh.c: names the kernel answers itself, what comes in on such a connection, and its end */
@@ -54,6 +57,20 @@ static void unref(sock *s) {
 static sock *hold(sock *s) { if (s) atomic_fetch_add(&s->refs, 1); return s; }
 static sock *peer_of(sock *s) { lock(&s->l); sock *p = hold(s->peer); unlock(&s->l); return p; }
 static bool packets(const sock *s) { return s->type == 2 || s->type == 5; }
+
+static void who_shut(sock *s, const char *how) {
+    k_thread *t = k_self();
+    s->shut_how = how, s->shut_at = k_now();
+    if (t && t->proc) s->shut_pid = t->proc->pid, memcpy(s->shut, t->proc->comm, 16);
+}
+void k_sock_given(k_file *f, k_process *to) {       /* binder.c: this file goes to that process */
+    if (f->ops != &k_sock_ops || !to) return;
+    SOCK(f)->given_pid = to->pid; memcpy(SOCK(f)->given, to->comm, 16);
+}
+/* Both ways shut at the other end, or here: for poll that is a hang-up, as if it were closed (Linux, unix_poll: SHUTDOWN_MASK). Until build 29
+ * only a closed end was one. A program that waits for the hang-up to forget its client (multimodalinput's sessions) then never did, and wrote
+ * each touch to a client that had shut its end (EPIPE every time). */
+static bool hung_up(const sock *s) { return !s->connected || !s->peer || s->peer->gone || (s->peer->deaf && s->peer->no_more) || (s->deaf && s->no_more); }
 
 /* ---- the queue ---- */
 static bool room(sock *to, size_t n) { return to->type == 2 ? to->count < 1024 && to->bytes < to->most * 4 : to->bytes == 0 || to->bytes + (packets(to) ? n : 0) < to->most; }
@@ -124,20 +141,11 @@ static void show_log(const k_process *from, const char *d, size_t n) {
  * appspawn starts the app as before ("cold start fail, to start normal"). HARBOR_WARM_APPS=1 (Linux tests): as build 25. */
 #define SPAWN_MAGIC 0xEF201234u
 #define SPAWN_HEADER 276u                   /* magic, type, length, id, tlv count, process name[256] (appspawn_msg.h, pack(4)) */
-static _Atomic uint64_t spawn_cold, spawn_seen, spawn_other; static char spawn_last[5][64]; static int spawn_last_n; static k_lock spawn_l = K_LOCK_INIT;
+static _Atomic uint64_t spawn_cold, spawn_seen, spawn_other; static k_lock spawn_l = K_LOCK_INIT;
 /* An app started on its own that ends within 15 s, with a status other than 0 or by a signal: three such in a row (nothing in between that
  * lived longer) and the rest of this run's apps start as copies again, as in build 25 (the cold start of HUAWEI's appspawn is not proven on
  * the iPhone; an app that never starts would be worse than a slow one). */
-static _Atomic int spawn_warm_again, spawn_early_row; static _Atomic uint64_t spawn_ended, spawn_early;
-void k_spawn_cold_ended(const char *comm, int pid, uint64_t lived, int status) {
-    atomic_fetch_add(&spawn_ended, 1);
-    bool early = lived < 15000000000ull && status != 0;
-    if (!early) { atomic_store(&spawn_early_row, 0); return; }
-    atomic_fetch_add(&spawn_early, 1);
-    k_say("appspawn: %s[%d], started as a program of its own, ended after %.1f s, %s %d", comm, pid, (double)lived / 1e9, status & 127 ? "signal" : "status", status & 127 ? status & 127 : status >> 8 & 255);
-    if (atomic_fetch_add(&spawn_early_row, 1) + 1 >= 3 && !atomic_exchange(&spawn_warm_again, 1))
-        k_say("appspawn: three apps started on their own ended at once in a row: the rest of this run's apps start as copies of appspawn again");
-}
+static _Atomic int spawn_warm_again, spawn_early_row; static _Atomic uint64_t spawn_ended, spawn_early, spawn_kept_copy;
 /* ---- which apps start on their own (build 27) ----
  * Build 26 on the iPhone: every app started on its own loads all of its libraries at places of its own (a copy shares appspawn's), and on
  * iOS all programs share one app's addresses: 23 such apps, and 'anywhere' had no room left after 20 s (the run before: iOS' graphics driver
@@ -148,19 +156,154 @@ void k_spawn_cold_ended(const char *comm, int pid, uint64_t lived, int status) {
 static const char *const cold_first[] = { "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.ohos.sceneboard", "com.huawei.hmos.inputmethod", "com.ohos.launcher" };
 #define COLD_OTHERS 4                       /* other apps on their own at once */
 #define COLD_ROOM (8ull << 30)              /* and only while the arena has this much free */
-static _Atomic uint64_t spawn_kept_copy;
+static _Atomic int first_early[LEN(cold_first)];       /* of each of those: how many of its last starts on its own ended early, in a row */
 uint64_t k_arena_free(void);
+static int first_of(const char *name) {     /* which of cold_first, name up to a ':' (an app's other processes too); -1: none */
+    size_t n = strcspn(name, ":");
+    for (size_t i = 0; i < LEN(cold_first); i++) if (strlen(cold_first[i]) == n && !strncmp(name, cold_first[i], n)) return (int)i;
+    return -1;
+}
+/* names for the report: the last of each kind */
+typedef struct { char name[8][64]; int n; } last_names;
+static last_names last_cold, last_copies, last_held;
+static void last_add(last_names *l, const char *name) { lock(&spawn_l); snprintf(l->name[l->n++ % (int)LEN(l->name)], sizeof l->name[0], "%s", name); unlock(&spawn_l); }
+static size_t last_say(const last_names *l, char *text, size_t room) {       /* with spawn_l held */
+    size_t n = 0; int k = (int)LEN(l->name); *text = 0;
+    for (int i = 0; i < MIN(l->n, k) && n + 70 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s%s", i ? ", " : " (the last: ", l->name[(l->n - 1 - i) % k]);
+    if (l->n && n + 2 < room) n += (size_t)snprintf(text + n, room - n, ")");
+    return n;
+}
+void k_spawn_cold_ended(const char *comm, const char *args, size_t args_n, int pid, uint64_t lived, int status) {
+    atomic_fetch_add(&spawn_ended, 1);
+    int first = -1; for (size_t i = 0; i < LEN(cold_first) && first < 0; i++) if (args && memmem(args, args_n, cold_first[i], strlen(cold_first[i]))) first = (int)i;
+    bool early = lived < 15000000000ull && status != 0;
+    if (early) {
+        atomic_fetch_add(&spawn_early, 1);
+        k_say("appspawn: %s[%d], started as a program of its own, ended after %.1f s, %s %d", comm, pid, (double)lived / 1e9, status & 127 ? "signal" : "status", status & 127 ? status & 127 : status >> 8 & 255);
+    }
+    if (first >= 0) { if (early) atomic_fetch_add(&first_early[first], 1); else atomic_store(&first_early[first], 0); return; }
+    if (!early) { atomic_store(&spawn_early_row, 0); return; }
+    if (atomic_fetch_add(&spawn_early_row, 1) + 1 >= 3 && !atomic_exchange(&spawn_warm_again, 1))
+        k_say("appspawn: three apps started on their own ended at once in a row: the rest of this run's apps start as copies of appspawn again");
+}
+/* The apps on the way to the setup screen always start on their own, however little room there is and whatever became of other apps (build 30;
+ * until then not while 'anywhere' was iOS' and less than 1 GB was free, nor after three other apps had ended early: a copy takes turns with
+ * every other copy, and the guide's first page then never comes). Only one that itself ended early three times in a row is tried once as a copy. */
 static bool spawn_cold_ok(const char *name) {
     static int all = -1; if (all < 0) { const char *e = getenv("HARBOR_COLD_APPS"); all = e && !strcmp(e, "all"); }
+    int first = first_of(name);
+    if (first >= 0) { int n = 3; return !atomic_compare_exchange_strong(&first_early[first], &n, 0); }
+    if (atomic_load(&spawn_warm_again)) return false;
     if (all) return true;
-    size_t n = strcspn(name, ":");
-    for (size_t i = 0; i < LEN(cold_first); i++) if (strlen(cold_first[i]) == n && !strncmp(name, cold_first[i], n)) return !k_short_of_room() || k_arena_free() >= (1ull << 30);
     uint64_t alive = atomic_load(&spawn_cold) - MIN(atomic_load(&spawn_cold), atomic_load(&spawn_ended));
-    return !k_short_of_room() && alive < COLD_OTHERS + LEN(cold_first) && k_arena_free() >= COLD_ROOM;
+    return alive < COLD_OTHERS + LEN(cold_first) && k_arena_free() >= COLD_ROOM;
 }
-static bool to_appspawn(const sock *s) {
-    const char *name = s->peer_name + 2; size_t n = strnlen(name, sizeof s->peer_name - 2);
-    return s->type == 1 && n >= 9 && !strcmp(name + n - 9, "/AppSpawn");
+/* ---- apps that wait until the setup guide is done (build 30) ----
+ * Build 29 on the iPhone: while the startup guide should have drawn its first page (its MainAbility was past half of its time limit 21 s into
+ * the run and past all of it at 71 s, 23 s before foundation ended), some 20 other extension abilities of HUAWEI's services were being
+ * started too, each a copy of appspawn that takes turns with all others or a program of its own with all of its libraries; each ran into its
+ * time limit as well, and together they used up the addresses. None of them shows anything during setup. So until the guide is done a
+ * request to start one is answered by Harbor as appspawn answers one it cannot carry out: foundation tells whoever asked that it did not
+ * start, at once, instead of both waiting for the time limit. An answer is the request's own header with a result and a pid behind it
+ * (appspawn_service.c SendResponse); how long it is differs between versions and is taken from appspawn's first good one in this run, with a result foundation has met before (APPSPAWN_SANDBOX_MOUNT_FAIL, builds 12 to 14).
+ * The guide is done when it ran and is gone for 10 s while the foundation that started it still runs; that is written down (ROOT/.setup-done)
+ * and nothing waits in later runs. Where no guide comes within 120 s of the first app, nothing waits either.
+ * HARBOR_START_ALL=1: nothing ever waits. */
+static const char *const later[] = { "hiai", "aidataservice", "adsservice", "intelligent", "fusionsearch", "pafservice", "hisearch", "aidispatch", "floatingnavigation", "calendardata" };
+#define SPAWN_FAILS 0x0D000008
+static uint8_t spawn_answer[1024]; static _Atomic uint32_t spawn_answer_n;      /* appspawn's own answer to a request that went well */
+static _Atomic uint64_t spawn_held; static const char *spawn_open;              /* why nothing waits any more */
+static struct { uint64_t first, gone, began; int pid, foundation, told; bool seen; } guide; static k_lock guide_l = K_LOCK_INIT;
+static uint64_t test_time(uint64_t ns) {
+#ifdef __linux__
+    const char *e = getenv("HARBOR_TEST_SETUP_DIV"); if (e && atoi(e) > 0) return ns / (uint64_t)atoi(e);     /* test/spawnhold-test.sh: sooner */
+#endif
+    return ns;
+}
+static bool setup_goes_on(void) {
+    if (spawn_open) return false;
+    int pid = 0, foundation = 0; uint64_t now = k_now(), began = 0; const char *open = NULL;
+    lock(&k_tasks);
+    for (k_process *p = k_processes; p; p = p->next) {
+        if (p->zombie) continue;
+        if (strstr(p->comm, "startupg") || (guide.told && p->pid == guide.told)) pid = p->pid, began = p->started;
+        else if (!strncmp(p->comm, "foundation", 11)) foundation = p->pid;
+    }
+    unlock(&k_tasks);
+    char f[1100]; snprintf(f, sizeof f, "%s/.setup-done", k_root);
+    lock(&guide_l);
+    if (!guide.first) {
+        guide.first = now;
+        FILE *o = fopen(f, "r"); if (o) { fclose(o); open = "the setup was done in an earlier run"; }
+    }
+    if (pid) { if (!guide.seen || guide.pid != pid) guide.began = began; guide.seen = true, guide.pid = pid, guide.foundation = foundation, guide.gone = 0; }
+    else if (guide.seen) {
+        if (!guide.gone || guide.foundation != foundation) guide.gone = now, guide.foundation = foundation;     /* (ended with foundation: it comes again) */
+        else if (now - guide.gone > test_time(10000000000ull)) {
+            open = "the setup guide is done";
+            if (guide.gone - guide.began > test_time(60000000000ull)) { FILE *o = fopen(f, "w"); if (o) fputs("the setup guide ran and ended\n", o), fclose(o); }
+        }
+    } else if (now - guide.first > test_time(120000000000ull)) open = "no setup guide came";
+    if (!open && atomic_load(&spawn_held) >= 400) open = "400 starts were refused (somebody asks again and again)";
+    bool first = open && !spawn_open;
+    if (first) spawn_open = open;
+    unlock(&guide_l);
+    if (first) k_say("appspawn: %s: no app waits any longer (%llu starts were put off)", open, (unsigned long long)atomic_load(&spawn_held));
+    return !open;
+}
+static bool spawn_waits(const char *name) {
+    static int off = -1; if (off < 0) off = getenv("HARBOR_START_ALL") != NULL;
+    if (off || spawn_open || first_of(name) >= 0) return false;
+    bool on = setup_goes_on();              /* asked at every start, so that it sees the guide come and go */
+    if (!on || !atomic_load(&spawn_answer_n)) return false;
+    char low[64]; size_t n = 0; for (; n < sizeof low - 1 && name[n]; n++) low[n] = (char)(name[n] >= 'A' && name[n] <= 'Z' ? name[n] + 32 : name[n]);
+    low[n] = 0;
+    for (size_t i = 0; i < LEN(later); i++) if (strstr(low, later[i])) return true;
+    return false;
+}
+static bool is_appspawn(const char *name, size_t room) { size_t n = strnlen(name + 2, room - 2); return n >= 9 && !strcmp(name + 2 + n - 9, "/AppSpawn"); }
+static bool to_appspawn(const sock *s) { return s->type == 1 && is_appspawn(s->peer_name, sizeof s->peer_name); }
+static bool from_appspawn(const sock *s) { return s->type == 1 && is_appspawn(s->name, sizeof s->name); }
+/* appspawn answers somebody: the first good answer is kept to answer like it. */
+static void spawn_learn(const uint8_t *d, size_t n) {
+    uint32_t magic, type; int32_t result[2];
+    if (n < SPAWN_HEADER + 8 || n > sizeof spawn_answer) return;
+    memcpy(&magic, d, 4), memcpy(&type, d + 4, 4), memcpy(result, d + SPAWN_HEADER, 8);
+    if (magic != SPAWN_MAGIC || type || result[0] || result[1] <= 0) return;        /* (the length in it is the request's: appspawn_service.c SendResponse) */
+    if (memmem(d + 20, 256, "startupguide", 12)) {       /* the guide runs, as what process */
+        lock(&guide_l); guide.told = guide.pid = result[1], guide.began = k_now(), guide.seen = true, guide.gone = 0; unlock(&guide_l);
+    }
+    if (!atomic_load(&spawn_answer_n)) { memcpy(spawn_answer, d, n); atomic_store(&spawn_answer_n, (uint32_t)n); }
+}
+/* With all of a request that waits taken in: the answer appspawn would give, into the asker's queue. */
+static void spawn_refuse(sock *s) {
+    uint32_t n = atomic_load(&spawn_answer_n);
+    message *m = calloc(1, sizeof *m + n);
+    m->room = m->n = n, memcpy(m->data, spawn_answer, n), memcpy(m->cred, s->peer_cred, 12);
+    memcpy(m->data, s->swallow_head, SPAWN_HEADER);
+    int32_t result[2] = { SPAWN_FAILS, 0 }; memcpy(m->data + SPAWN_HEADER, result, 8);
+    if (push(s, m) < 0) free_message(m);
+}
+/* What is written to appspawn's socket: 1 when it is taken in here instead (a request that waits, or the rest of one). */
+static bool spawn_taken(sock *s, const struct iovec *v, uint64_t nv, size_t total) {
+    if (s->swallow) {
+        s->swallow -= MIN(s->swallow, total);
+        if (!s->swallow) spawn_refuse(s);
+        return true;
+    }
+    uint8_t d[SPAWN_HEADER]; uint32_t magic, type, len;
+    if (!total || nv < 1 || v[0].iov_len < SPAWN_HEADER || !k_copy(d, v[0].iov_base, sizeof d)) return false;
+    memcpy(&magic, d, 4), memcpy(&type, d + 4, 4), memcpy(&len, d + 8, 4);
+    if (magic != SPAWN_MAGIC || type != 0 || total > len) return false;
+    char name[64]; size_t k = 0; for (; k < sizeof name - 1 && d[20 + k] >= 32 && d[20 + k] < 127; k++) name[k] = (char)d[20 + k];
+    name[k] = 0;
+    if (!spawn_waits(name)) return false;
+    memcpy(s->swallow_head, d, SPAWN_HEADER);
+    last_add(&last_held, name);
+    if (atomic_fetch_add(&spawn_held, 1) < 30) k_say("appspawn: %s waits until the setup guide is done: its start is answered with an error", name);
+    s->swallow = len - total;
+    if (!s->swallow) spawn_refuse(s);
+    return true;
 }
 static void spawn_on_its_own(uint8_t *d, size_t n) {
     static int warm = -1; if (warm < 0) warm = getenv("HARBOR_WARM_APPS") != NULL;
@@ -170,25 +313,27 @@ static void spawn_on_its_own(uint8_t *d, size_t n) {
     if (magic != SPAWN_MAGIC) return;
     atomic_fetch_add(&spawn_seen, 1);
     memcpy(&tlv_len, d + SPAWN_HEADER, 2), memcpy(&tlv_type, d + SPAWN_HEADER + 2, 2), memcpy(&count, d + SPAWN_HEADER + 4, 4), memcpy(&flags, d + SPAWN_HEADER + 8, 4);
-    if (type != 0 || tlv_type != 1 || !count || tlv_len < 12 || warm || atomic_load(&spawn_warm_again)) { atomic_fetch_add(&spawn_other, 1); return; }    /* 0 MSG_APP_SPAWN, 1 TLV_MSG_FLAGS */
+    if (type != 0 || tlv_type != 1 || !count || tlv_len < 12 || warm) { atomic_fetch_add(&spawn_other, 1); return; }    /* 0 MSG_APP_SPAWN, 1 TLV_MSG_FLAGS */
     char name[64]; size_t k = 0; for (; k < sizeof name - 1 && d[20 + k] >= 32 && d[20 + k] < 127; k++) name[k] = (char)d[20 + k];
     name[k] = 0;
-    if (!spawn_cold_ok(name)) { atomic_fetch_add(&spawn_kept_copy, 1); return; }
+    if (!spawn_cold_ok(name)) { atomic_fetch_add(&spawn_kept_copy, 1); last_add(&last_copies, name); if (k_setup_path(name)) k_say("setup path: %s is to start as a copy of appspawn (it ended early three times on its own)", name); return; }
     flags |= 1u;                            /* APP_FLAGS_COLD_BOOT */
     memcpy(d + SPAWN_HEADER + 8, &flags, 4);
     atomic_fetch_add(&spawn_cold, 1);
-    lock(&spawn_l); snprintf(spawn_last[spawn_last_n++ % 5], 64, "%s", name); unlock(&spawn_l);
+    last_add(&last_cold, name);
     if (atomic_load(&spawn_cold) <= 40) k_say("appspawn: %s is to start as a program of its own (cold start), not as a copy of appspawn", name);
 }
 void harbor_spawn_state(char *text, size_t room) {
+    size_t n = (size_t)snprintf(text, room, "apps asked of appspawn: %llu (and %llu other requests); started as programs of their own (cold start): %llu",
+                                (unsigned long long)atomic_load(&spawn_seen), (unsigned long long)atomic_load(&spawn_other), (unsigned long long)atomic_load(&spawn_cold));
     lock(&spawn_l);
-    size_t n = (size_t)snprintf(text, room, "apps asked of appspawn: %llu, %llu of them to start as programs of their own (cold start), %llu other requests; %llu started on their own ended, %llu of them within 15 s badly%s",
-                                (unsigned long long)atomic_load(&spawn_seen), (unsigned long long)atomic_load(&spawn_cold), (unsigned long long)atomic_load(&spawn_other),
-                                (unsigned long long)atomic_load(&spawn_ended), (unsigned long long)atomic_load(&spawn_early), atomic_load(&spawn_warm_again) ? "; copies of appspawn again since three such in a row" : "");
-    if (n < room) n += (size_t)snprintf(text + n, room - n, "; %llu kept as copies (not on the way to the setup screen, or no room)", (unsigned long long)atomic_load(&spawn_kept_copy));
-    if (n > room) n = room;
-    for (int i = 0; i < MIN(spawn_last_n, 5) && n + 70 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s%s", i ? ", " : " (the last: ", spawn_last[(spawn_last_n - 1 - i) % 5]);
-    if (spawn_last_n && n + 2 < room) snprintf(text + n, room - n, ")");
+    if (n < room) n += last_say(&last_cold, text + n, room - n);
+    if (n < room) n += (size_t)snprintf(text + n, room - n, "; %llu of those ended, %llu of them within 15 s badly%s; started as copies of appspawn: %llu", (unsigned long long)atomic_load(&spawn_ended), (unsigned long long)atomic_load(&spawn_early),
+                                        atomic_load(&spawn_warm_again) ? " (three in a row: others are copies again since)" : "", (unsigned long long)atomic_load(&spawn_kept_copy));
+    if (n < room) n += last_say(&last_copies, text + n, room - n);
+    if (n < room) n += (size_t)snprintf(text + n, room - n, "; put off until the setup guide is done: %llu", (unsigned long long)atomic_load(&spawn_held));
+    if (n < room) n += last_say(&last_held, text + n, room - n);
+    if (n < room && spawn_open) n += (size_t)snprintf(text + n, room - n, "; nothing waits any more: %s", spawn_open);
     unlock(&spawn_l);
 }
 
@@ -197,21 +342,27 @@ void harbor_spawn_state(char *text, size_t room) {
  * failed", "EventMonitorHandler Send message failed"; it waits and tries again on EAGAIN, so this is another error: EPIPE, the only one
  * Harbor gives there, when the other end is closed). Which of its clients it was is not in the log; this says who wrote, to whose socket,
  * and how often. */
-static struct { char from[16], to[16]; int from_pid, to_pid; uint64_t n; } gone_w[6]; static int gone_wn; static _Atomic uint64_t gone_all; static k_lock gone_l = K_LOCK_INIT;
-static void wrote_to_gone(const k_process *p, const sock *to) {
+static struct { char from[16], to[16], shut[16]; int from_pid, to_pid, shut_pid; const char *how; const sock *s; uint64_t n, first, after; bool told; } gone_w[10]; static int gone_wn; static _Atomic uint64_t gone_all; static k_lock gone_l = K_LOCK_INIT;
+static void wrote_to_gone(const k_process *p, sock *to) {
     atomic_fetch_add(&gone_all, 1);
-    char to_comm[16] = "gone";
-    lock(&k_tasks); k_process *q = k_process_find(to->cred[0]); if (q) snprintf(to_comm, 16, "%s", q->comm); unlock(&k_tasks);
+    char to_comm[16] = "gone"; int to_pid = to->given_pid ? to->given_pid : to->cred[0];
+    if (to->given_pid) memcpy(to_comm, to->given, 16);
+    else { lock(&k_tasks); k_process *q = k_process_find(to_pid); if (q) snprintf(to_comm, 16, "%s", q->comm); unlock(&k_tasks); }
     lock(&gone_l);
-    int i = 0; while (i < gone_wn && !(gone_w[i].from_pid == p->pid && gone_w[i].to_pid == to->cred[0])) i++;
-    if (i == gone_wn && gone_wn < (int)LEN(gone_w)) { i = gone_wn++; snprintf(gone_w[i].from, 16, "%s", p->comm), gone_w[i].from_pid = p->pid, gone_w[i].to_pid = to->cred[0]; snprintf(gone_w[i].to, 16, "%s", to_comm); }
-    if (i < gone_wn) gone_w[i].n++;
+    int i = 0; while (i < gone_wn && !(gone_w[i].s == to && gone_w[i].from_pid == p->pid)) i++;
+    if (i == gone_wn && gone_wn < (int)LEN(gone_w)) {
+        i = gone_wn++; memcpy(gone_w[i].from, p->comm, 16), memcpy(gone_w[i].to, to_comm, 16), memcpy(gone_w[i].shut, to->shut, 16);
+        gone_w[i].s = to, gone_w[i].from_pid = p->pid, gone_w[i].to_pid = to_pid, gone_w[i].shut_pid = to->shut_pid, gone_w[i].how = to->shut_how, gone_w[i].first = k_now(), gone_w[i].after = to->shut_at ? k_now() - to->shut_at : 0;
+    }
+    if (i < gone_wn) gone_w[i].n++, gone_w[i].told = atomic_load(&to->hup_seen);
     unlock(&gone_l);
 }
 void harbor_gone_peers(char *text, size_t room) {
     lock(&gone_l);
     size_t n = (size_t)snprintf(text, room, "written to a local socket whose other end was closed: %llu times", (unsigned long long)atomic_load(&gone_all));
-    for (int i = 0; i < gone_wn && n + 90 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s %s[%d] to a socket made by %s[%d] %llu times", i ? "," : ":", gone_w[i].from, gone_w[i].from_pid, gone_w[i].to, gone_w[i].to_pid, (unsigned long long)gone_w[i].n);
+    for (int i = 0; i < gone_wn && n + 230 < room; i++)
+        n += (size_t)snprintf(text + n, room - n, "%s %.16s[%d] %llu times to the one of %.16s[%d] (%.16s[%d] %s %.1f s before the first; the writer %s told so)", i ? ";" : ":", gone_w[i].from, gone_w[i].from_pid,
+                              (unsigned long long)gone_w[i].n, gone_w[i].to, gone_w[i].to_pid, gone_w[i].shut, gone_w[i].shut_pid, gone_w[i].how ? gone_w[i].how : "let go of it", (double)gone_w[i].after / 1e9, gone_w[i].told ? "was" : "was not");
     unlock(&gone_l);
 }
 static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_t nv, k_file **files, int nfile, const int32_t *cred, bool wait, bool quiet) {
@@ -222,6 +373,7 @@ static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_
     k_process *p = PROC; k_thread *t = k_self();
     int64_t r = 0;
     if (s->no_more) r = broken_pipe(quiet);
+    if (r >= 0 && to_appspawn(s) && !to->gone && spawn_taken(s, v, nv, total)) { for (int i = 0; i < nfile; i++) k_put(files[i]); free(files); return (int64_t)total; }
     do {
         if (r < 0) break;
         size_t n = packets(to) ? total : MIN(total - done, 32768), cap = packets(to) ? n : MAX(n, 2048);
@@ -235,6 +387,7 @@ static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_
         }
         if (r < 0) { free_message(m); break; }
         if (!done && to_appspawn(s)) spawn_on_its_own((uint8_t *)m->data, n);
+        if (!done && from_appspawn(s)) spawn_learn((const uint8_t *)m->data, n);
         if (cred) memcpy(m->cred, cred, 12); else m->cred[0] = p->pid, m->cred[1] = (int32_t)p->euid, m->cred[2] = (int32_t)p->egid;
         if (k_verbose && s->type == 2 && n > 28 && strstr(to->name + 2, "hilogInput")) show_log(p, m->data, n);
         m->token[0] = t->token, m->token[1] = t->first_token;
@@ -245,6 +398,9 @@ static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_
             if (e < 0) { r = e == -L_ETIMEDOUT ? -L_EAGAIN : -RESTART_AGAIN; break; }
         }
         if (r == -L_EPIPE && to->type != 2) wrote_to_gone(p, to);
+        /* The one a datagram socket was connected to is gone: said once, then it is connected to nobody (Linux, unix_dgram_sendmsg), which is
+         * how a program learns to connect again, to the one that took its place (the log's clients after hilogd was started again). */
+        if (r == -L_EPIPE && to->type == 2 && to->gone) { lock(&s->l); bool mine = s->peer == to; if (mine) s->peer = NULL, s->connected = false; unlock(&s->l); }        /* (somebody may be polling its queue: it stays, as in sock_connect) */
         if (r < 0) { free_message(m); if (r == -L_EPIPE) r = done ? (int64_t)done : to->type == 2 ? -L_ECONNREFUSED : broken_pipe(quiet); break; }
         done += n;
     } while (done < total);
@@ -340,7 +496,7 @@ static int64_t sock_read(k_file *f, void *to, uint64_t n, int64_t at) {
 static int64_t sock_write(k_file *f, const void *p, uint64_t n, int64_t at) {
     struct iovec v = { (void *)p, n };
     sock *s = SOCK(f), *to = peer_of(s);
-    if (!to) return s->type == 2 ? -L_EDESTADDRREQ : -L_ENOTCONN;
+    if (!to) return -L_ENOTCONN;
     int64_t r = send(f, s, to, &v, 1, NULL, 0, NULL, k_blocking(f), false);
     unref(to);
     return r;
@@ -351,7 +507,7 @@ static int sock_poll(k_file *f, k_poll *w) {
     lock(&s->l);
     if (s->first || s->waiting || s->deaf) r |= P_IN;
     bool stream = s->type == 1 || s->type == 5;
-    if (stream && !s->listening && (!s->connected || !s->peer || s->peer->gone)) r |= P_IN | P_HUP | (s->connected ? P_RDHUP : 0);
+    if (stream && !s->listening && hung_up(s)) { r |= P_IN | P_HUP | (s->connected ? P_RDHUP : 0); if (s->peer) s->peer->hup_seen = true; }
     if (stream && s->peer && s->peer->no_more) r |= P_IN | P_RDHUP;
     unlock(&s->l);
     if (to) { lock(&to->l); if (room(to, 0) && !to->gone) r |= P_OUT; if (stream && to->gone) r |= P_OUT; unlock(&to->l); }
@@ -379,6 +535,7 @@ static void sock_close(k_file *f) {
     if (s->bound) unbind(s);
     lock(&s->l);
     s->gone = true;
+    if (!s->shut_how) who_shut(s, k_self() && k_self()->proc && atomic_load(&k_self()->proc->dying) ? "ended" : "closed it");
     sock *w = s->waiting, *p = hold(s->peer); s->waiting = NULL;
     message *m = s->first; s->first = s->last = NULL, s->bytes = 0, s->count = 0;
     unlock(&s->l);
@@ -630,7 +787,7 @@ static int64_t send_message(k_file *f, struct l_msghdr *h, uint64_t flags) {
         int64_t n = name_key(h->name, h->name_n, false, key, raw);
         if (n < 0) { free(v); return n; }
         if (!(to = find_bound(key))) { free(v); return -L_ECONNREFUSED; }
-    } else if (!(to = peer_of(s))) { free(v); return s->type == 2 ? -L_EDESTADDRREQ : -L_ENOTCONN; }
+    } else if (!(to = peer_of(s))) { free(v); return -L_ENOTCONN; }
     k_file **files = NULL; int nfile = 0; int32_t cred[3]; bool own = false; int64_t r = 0;
     if (h->control_n >= 16) {
         uint8_t *c = malloc(h->control_n);
@@ -714,6 +871,7 @@ int64_t k_pipe_call(uint64_t nr, const uint64_t *a, bool *mine) {
         lock(&s->l);
         if (a[1] == 0 || a[1] == 2) s->deaf = true;
         if (a[1] == 1 || a[1] == 2) s->no_more = true;
+        if (s->deaf && s->no_more && !s->shut_how) who_shut(s, "shut it down");
         unlock(&s->l);
         k_wake(&s->q);
         if (p) k_wake(&p->q);

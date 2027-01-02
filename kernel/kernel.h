@@ -218,9 +218,10 @@ typedef struct k_inside {                   /* a library inside an app package *
 extern const k_ops k_program_ops, k_shm_ops, k_host_ops;
 k_memory *k_memory_new(void);
 void k_memory_put(k_memory *m);
-void k_rooms_keep(void);                    /* sets the place for great reservations aside (mem.c) */
+void k_rooms_keep(void);                    /* sets Harbor's own place for programs aside (mem.c) */
+void k_rooms_grow(void);                    /* and, once the packs are loaded, all the rest of the addresses iOS does not need itself */
 uint64_t k_program_place(uint64_t len, uint64_t hint);   /* a place for a program's mapping: 'anywhere', then Harbor's own (mem.c) */
-bool k_short_of_room(void);                 /* 'anywhere' had no room for a program (mem.c) */
+bool k_short_of_room(void);                 /* 'anywhere' is for iOS alone (mem.c) */
 int64_t k_mmap(uint64_t at, uint64_t len, uint64_t prot, uint64_t flags, k_file *f, uint64_t off);
 int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len);
 int64_t k_mprotect(uint64_t at, uint64_t len, uint64_t prot);
@@ -274,6 +275,7 @@ void k_action_set(k_process *p, int sig, const k_action *in, k_action *old);
 bool k_runnable(k_process *p, uint64_t at);  /* does p have code at at, runnable by the host? (else on the iPhone a jump there ends the app) */
 extern _Atomic uint64_t k_bad_jumps;         /* jumps Harbor itself would have made to where no code is, ended as SIGSEGV instead */
 bool k_port_runnable(uint64_t at);           /* the host can run at at */
+bool k_vital(const char *name);             /* proc.c */
 bool k_setup_path(const char *name);        /* SceneBoard or the startup guide (their start and end are always said) */
 #define FDS 32768
 struct k_process {
@@ -305,6 +307,7 @@ struct k_process {
     /* proc.c, for finding why a copy ends at once (build 12: appspawn's ohos.sceneboard, settingsdata and location ended with status 0
      * ~85 ms after each fork, thousands of times, and said nothing): fresh = copied by fork and running no program of its own (an app from
      * appspawn); while fresh and young, its last calls; where it called exit */
+    bool vital;                             /* without it nothing is left (proc.c k_vital): it gets the last places there are, and its fork is tried again */
     bool fresh;
     bool cold_app;                          /* appspawn -mode app_cold: an app of appspawn's with a program of its own (pipe.c, build 26) */
     struct k_call_note { uint32_t nr; int tid; uint32_t ms; int64_t r; uint64_t a[3]; char path[48]; } notes[48]; _Atomic int note_n;
@@ -319,7 +322,7 @@ extern k_lock k_tasks;
 extern k_process *k_processes;
 extern k_queue k_task_changed;
 #define PROC (k_self()->proc)
-void k_spawn_cold_ended(const char *comm, int pid, uint64_t lived, int status);     /* pipe.c: an app appspawn started on its own ended */
+void k_spawn_cold_ended(const char *comm, const char *args, size_t args_n, int pid, uint64_t lived, int status);     /* pipe.c: an app appspawn started on its own ended */
 k_thread *k_thread_new(k_process *p);
 k_process *k_process_find(int pid);         /* with k_tasks held */
 int64_t k_clone(k_thread *t);
@@ -383,6 +386,7 @@ void k_screen_size(int *w, int *h, int *hz);
 uint64_t k_screen_shown(void);                                           /* pictures so far */
 int64_t k_sock_answer(void *conn, const void *data, size_t n, k_file *file);       /* pipe.c: to the program at the other end of a socket the kernel answers; takes file over */
 void k_sock_unserve(void *conn);
+void k_sock_given(k_file *f, k_process *to);                             /* a socket passed to another process, for the report */
 
 /* ---- saying things ---- */
 void k_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

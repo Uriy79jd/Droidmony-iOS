@@ -44,6 +44,28 @@ void k_action_set(k_process *p, int sig, const k_action *in, k_action *old) { lo
 /* The programs on the way to the setup screen (SceneBoard, the startup guide): when each began and how it ended, always said (the report keeps
  * Harbor's own lines from the start), so that a phone run shows whether they ran at all and for how long. */
 bool k_setup_path(const char *name) { return strstr(name, "sceneboa") || strstr(name, "startupg") || strstr(name, "oobe"); }
+/* The programs without which nothing is left to see or touch (build 30): init and what every other one asks (the log, samgr, foundation,
+ * appspawn, settingsdata), the screen and touch, and the way to the setup screen. Build 29 on the iPhone: foundation ended at 94 s over 1 MB
+ * it did not get, hilogd and the input method at the same moment, and SceneBoard and the startup guide were ended with foundation. They get
+ * the last places in Harbor's own place (mem.c), and a fork of theirs is tried again. name: a whole name, a program's name as it is shown
+ * (its last 15 characters for an app), or all of a program's arguments. */
+bool k_vital(const char *name) {
+    static const char *const names[] = { "init", "ueventd", "hilogd", "samgr", "foundation", "appspawn", "render_service", "multimodalinput", "allocator_host", "composer_host", "hdf_devmgr",
+                                         "accesstoken_service", "param_watcher" }, *const parts[] = { "sceneboa", "startupg", "settingsd", "inputmeth", "s.launcher" };
+    for (size_t i = 0; i < LEN(names); i++) if (!strncmp(name, names[i], 15)) return true;
+    for (size_t i = 0; i < LEN(parts); i++) if (strstr(name, parts[i])) return true;
+    return false;
+}
+static bool vital_args(const char *path, const char *a, size_t n) {     /* of a program about to start: itself, or what it is told to run (sa_main PROFILE, appspawn ... NAME) */
+    char b[64];
+    for (const char *s = path, *end = NULL;;) {
+        const char *base = strrchr(s, '/'); snprintf(b, sizeof b, "%s", base ? base + 1 : s);
+        char *dot = strstr(b, ".json"); if (dot) *dot = 0;
+        if (k_vital(b)) return true;
+        s = end ? s + strlen(s) + 1 : a; end = a + n;
+        if (s >= end) return false;
+    }
+}
 bool k_runnable(k_process *p, uint64_t at) {
     k_region r;
     if (at < 0x10000 || (at & 3) || !k_region_find(p->mem, at, &r) || !(r.prot & 4)) return false;
@@ -500,7 +522,7 @@ k_process *k_process_new(k_process *from) {
     for (int i = 0; i < p->nfd; i++) if (from->fd[i]) p->fd[i] = k_hold(from->fd[i]);
     unlock(&from->files_l);
     p->names = k_names_hold(from->names);
-    memcpy(p->cwd, from->cwd, sizeof p->cwd), memcpy(p->oom, from->oom, sizeof p->oom), memcpy(p->comm, from->comm, 16), memcpy(p->born, from->comm, 16);
+    memcpy(p->cwd, from->cwd, sizeof p->cwd), memcpy(p->oom, from->oom, sizeof p->oom), memcpy(p->comm, from->comm, 16), memcpy(p->born, from->comm, 16), p->vital = from->vital;
     memcpy(p->ctx, from->ctx, sizeof p->ctx);
     p->umask = from->umask, p->caps = from->caps;
     p->uid = from->uid, p->euid = from->euid, p->suid = from->suid, p->gid = from->gid, p->egid = from->egid, p->sgid = from->sgid;
@@ -545,6 +567,12 @@ int64_t k_clone(k_thread *t) {
             uint64_t from = k_now();
             saved = k_save_memory(p->mem, p);
             p->mem->cost = k_now() - from;
+            /* init takes a failed fork as the end of that service (it is not started again), foundation and samgr start nothing more: theirs
+             * is tried again while others give back what they have, for up to 2 s (build 30) */
+            for (int again = 0; !saved && p->vital && again < 20 && !atomic_load(&p->dying); again++) {
+                struct timespec s = { 0, 100000000 }; nanosleep(&s, NULL);
+                if ((saved = k_save_memory(p->mem, p))) k_say("%s[%d]: its fork went on after %d tries", p->comm, p->pid, again + 2);
+            }
             if (!saved) { atomic_fetch_sub(&p->mem->refs, 1); k_thaw(p); free(n); return -L_ENOMEM; }   /* nothing could be put aside (mem.c) */
         } else if (!(flags & 0x4000)) { n->alt_size = 0; }
     }
@@ -662,6 +690,7 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
     k_binder_thread_gone(t);
 
     k_memory *m = k_memory_new(), *old = p->mem;
+    p->vital = vital_args(first, a, an);
     int64_t at = k_load(m, g), lat = g == ld ? at : at < 0 ? at : k_load(m, ld);
     uint64_t stack = lat < 0 ? 0 : k_program_place(STACK, 0);
     if (!stack || mmap((void *)stack, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
@@ -943,7 +972,7 @@ static void process_gone(k_process *p) {
     k_share_leave(p);
     if (m) k_memory_put(m);
     if (k_verbose) k_say("%s[%d] ended, status %#x", p->comm, p->pid, p->status);
-    if (p->cmdline && p->cmdline_len > 8 && memmem(p->cmdline, p->cmdline_len, "app_cold", 9)) k_spawn_cold_ended(p->comm, p->pid, k_now() - p->started, p->status);
+    if (p->cmdline && p->cmdline_len > 8 && memmem(p->cmdline, p->cmdline_len, "app_cold", 9)) k_spawn_cold_ended(p->comm, p->cmdline, p->cmdline_len, p->pid, k_now() - p->started, p->status);
     if (k_setup_path(p->comm)) k_say("setup path: %.16s[%d] ended after %.1f s, %s %d", p->comm, p->pid, (double)(k_now() - p->started) / 1e9, p->status & 127 ? "signal" : "status", p->status & 127 ? p->status & 127 : p->status >> 8 & 255);
     if (p->fresh) short_life(p);
     lock(&k_tasks);
