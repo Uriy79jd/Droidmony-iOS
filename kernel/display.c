@@ -299,7 +299,8 @@ static int64_t card_ioctl(k_file *f, uint64_t cmd, uint64_t arg) {
         give(q[2], &w[9], ids, LEN(ids));
         give(q[0], &w[10], &encoder, 1);
         w[11] = ENCODER, w[13] = 16, w[14] = 1, w[15] = 1;           /* a built-in screen, connected */
-        w[16] = (uint32_t)(screen.mm_width ? screen.mm_width : screen.width * 254 / 4600), w[17] = (uint32_t)(screen.mm_height ? screen.mm_height : screen.height * 254 / 4600), w[18] = 1;
+        int dpi = getenv("HARBOR_DPI") ? atoi(getenv("HARBOR_DPI")) : 480; if (dpi < 80) dpi = 480;          /* the density app/main.m tells HarmonyOS (build 25: one number) */
+        w[16] = (uint32_t)(screen.mm_width ? screen.mm_width : screen.width * 254 / (dpi * 10)), w[17] = (uint32_t)(screen.mm_height ? screen.mm_height : screen.height * 254 / (dpi * 10)), w[18] = 1;
         return 0;
     }
     case 0xAA: {

@@ -663,7 +663,7 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
 
     k_memory *m = k_memory_new(), *old = p->mem;
     int64_t at = k_load(m, g), lat = g == ld ? at : at < 0 ? at : k_load(m, ld);
-    uint64_t stack = lat < 0 ? 0 : (uint64_t)k_port_reserve(0, STACK);
+    uint64_t stack = lat < 0 ? 0 : k_program_place(STACK, 0);
     if (!stack || mmap((void *)stack, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
         k_say("%s: no memory to start it", path);
         lock(&k_tasks); k_exit_process(p, L_SIGKILL); unlock(&k_tasks);

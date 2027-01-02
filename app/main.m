@@ -70,7 +70,12 @@ static NSInteger native_w, native_h; static CGFloat px_per_pt = 3;
 static int bar_top, bar_bottom;                               /* in pixels; 0 when full screen */
 static bool screen_fixed;                                     /* harbor_screen has been told: the size holds until the next start */
 static UIWindow *the_window;
-enum { DPI = 460 };                                           /* an iPhone 16's pixels per inch (also 16 Pro, 15, 14 Pro...) */
+/* HarmonyOS' density (build 25): 480 = 3 pixels a vp, as iOS draws 3 pixels a point, so HarmonyOS is 393 vp wide as iOS is 393 points. One
+ * number everywhere: DMS' display_manager_config.xml (brought in below: the stock one says 240, and DMS reads /system's, so Harbor's copy in
+ * /vendor was never read) and what the display driver tells render_service (drivers/composer.cc: physical size from it). Builds 17-24 told
+ * 460 there while DMS laid out at 240/160 = 1.5: SceneBoard's status bar filled about half of the width. (The iPhone has 460 pixels an inch.) */
+enum { DPI = 480 };
+static int cutout_x, cutout_y, cutout_w, cutout_h;              /* the Dynamic Island on HarmonyOS' screen, in pixels; 0 with bars */
 static bool with_bars(void) { return [NSUserDefaults.standardUserDefaults integerForKey:SCREEN_MODE] == 1; }
 static NSString *mode_name(bool bars) { return bars ? @"With bars" : @"Full screen"; }
 static NSString *screen_line(void) {
@@ -545,6 +550,23 @@ DROIDMONY_CLASS(Settings) @interface Settings : UITableViewController
 /* ---- the one view controller ---- */
 DROIDMONY_CLASS(Main) @interface Main : UIViewController
 @end
+/* The stock XML with <dpi>, <defaultDisplayCutoutPath> and <cutoutArea> set (added when it has none); everything else as HUAWEI made it. */
+static NSString *screen_config(NSString *stock, int dpi, NSString *cutPath, NSString *cutArea) {
+    NSMutableString *s = stock.mutableCopy;
+    void (^set)(NSString *, NSString *) = ^(NSString *tag, NSString *value) {
+        NSRegularExpression *r = [NSRegularExpression regularExpressionWithPattern:[NSString stringWithFormat:@"<%@>[^<]*</%@>", tag, tag] options:0 error:nil];
+        NSString *with = [NSString stringWithFormat:@"<%@>%@</%@>", tag, [NSRegularExpression escapedTemplateForString:value], tag];
+        if (![r replaceMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:with]) {
+            NSRange end = [s rangeOfString:@"</Configs>" options:NSBackwardsSearch];
+            if (end.location != NSNotFound) [s insertString:[NSString stringWithFormat:@"    <%@>%@</%@>\n", tag, value, tag] atIndex:end.location];
+        }
+    };
+    set(@"dpi", [NSString stringWithFormat:@"%d", dpi]);
+    set(@"defaultDisplayCutoutPath", cutPath);
+    if ([s rangeOfString:@"<cutoutArea>"].location != NSNotFound) set(@"cutoutArea", cutArea);
+    return s;
+}
+
 @implementation Main { Screen *screen; Splash *splash; bool handed; CFAbsoluteTime log_at; UITextView *log; UIView *crash; UILabel *installing, *waiting; UIButton *gear, *copyButton, *lastButton; CADisplayLink *link; NSTimer *timer; dispatch_source_t sampler; uint64_t logged; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return !(bar_top || bar_bottom); }
@@ -716,6 +738,25 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
 - (void)shareBefore:(UIView *)b { share_from(self, b, report(before ?: now, true)); }
 - (void)startAgain { [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"endedUnexpectedly"]; [crash removeFromSuperview]; crash = nil; [self start]; }
 
+/* DMS' description of the screen (build 25): the stock display_manager_config.xml with this screen's density and cut-out, brought in the place
+ * of each copy there is (DMS reads the one of the highest layer: /system in this firmware, boots 16E/F "filePath: /system/etc/window/...") */
+- (void)bringScreenConfig:(NSString *)system {
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *mine = [dir stringByAppendingPathComponent:@"display_manager_config.xml"];
+    NSString *cut = cutout_w ? [NSString stringWithFormat:@"M %d,%d h %d v %d h -%d z", cutout_x, cutout_y, cutout_w, cutout_h, cutout_w] : @"";
+    int brought = 0;
+    for (NSString *layer in @[ @"system", @"chip_prod", @"sys_prod" ]) {
+        NSString *name = [NSString stringWithFormat:@"/%@/etc/window/resources/display_manager_config.xml", layer];
+        NSString *stock = [NSString stringWithContentsOfFile:[[system stringByAppendingPathComponent:@"files"] stringByAppendingString:name] encoding:NSUTF8StringEncoding error:nil];
+        if (!stock) continue;
+        NSString *x = screen_config(stock, DPI, cut, cutout_w ? [NSString stringWithFormat:@"%d %d %d %d", cutout_x, cutout_y, cutout_w, cutout_h] : @"0 0 0 0");
+        NSString *file = [mine stringByAppendingFormat:@".%@", layer];
+        if (![x writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil] || !harbor_bring(name.UTF8String, file.fileSystemRepresentation)) { say([@"harbor: the screen's description could not be brought in for " stringByAppendingString:name]); continue; }
+        brought++;
+    }
+    say([NSString stringWithFormat:@"harbor: screen for DMS: %d dpi (%.2f pixels a vp, %.0f x %.0f vp), cut-out %@, in %d place(s)", DPI, DPI / 160.0, screen_w * 160.0 / DPI, screen_h * 160.0 / DPI, cutout_w ? cut : @"none", brought]);
+}
+
 - (void)start {
     link = [CADisplayLink displayLinkWithTarget:self selector:@selector(frame)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -734,6 +775,18 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
             bar_top = (int)ceil(in.top * px_per_pt), bar_bottom = (int)ceil(in.bottom * px_per_pt);
             screen_h = (native_h - bar_top - bar_bottom) & ~1;
             bar_bottom = (int)(native_h - bar_top - screen_h);
+        }
+        cutout_w = cutout_h = 0;
+        if (!with_bars()) {
+            UIEdgeInsets in = (self.view.window ?: the_window).safeAreaInsets;
+            if (in.top < 1 && native_h / px_per_pt >= 812) in.top = 59;
+            if (in.top >= 51) {                 /* a Dynamic Island (iPhone 14 Pro and later: 126 x 37 points, 11 points from the top) */
+                cutout_w = (int)lround(126 * px_per_pt), cutout_h = (int)lround(37 * px_per_pt), cutout_y = (int)lround(11 * px_per_pt);
+                cutout_x = (int)((screen_w - cutout_w) / 2);
+            } else if (in.top >= 44) {          /* a notch (iPhone X to 14): 209 x 30 points at the top */
+                cutout_w = (int)lround(209 * px_per_pt), cutout_h = (int)lround(30 * px_per_pt), cutout_y = 0;
+                cutout_x = (int)((screen_w - cutout_w) / 2);
+            }
         }
         screen_fixed = true;
         char dpi[8]; snprintf(dpi, sizeof dpi, "%d", DPI); setenv("HARBOR_DPI", dpi, 1);      /* kernel/msh.c tells HarmonyOS */
@@ -814,6 +867,7 @@ DROIDMONY_CLASS(Main) @interface Main : UIViewController
         /* Harbor's settings for HarmonyOS as this build has them (firmware/droidmony.para), also where HarmonyOS was installed by an older one */
         NSString *para = [droidmony_bundle_path() stringByAppendingPathComponent:@"install/droidmony.para"];
         if (!harbor_bring("/system/etc/param/ohos_const/droidmony.para", para.fileSystemRepresentation)) say(@"harbor: this build's droidmony.para could not be brought in: HarmonyOS keeps the one it was installed with");
+        [self bringScreenConfig:system];
         now->booted_at = CFAbsoluteTimeGetCurrent();
         film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
         /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */

@@ -154,6 +154,17 @@ uint64_t k_uncopied_again(void);
 typedef struct { uint64_t at, end; } k_span;
 static struct { uint64_t lo, hi; k_span *f; int n, cap; uint64_t in_use, peak, given_up, taken, refused, back; uint64_t copies, copies_peak, copies_n, copies_out; } ar;
 static k_lock ar_l = K_LOCK_INIT;
+/* ---- when 'anywhere' has no room left for programs (build 25) ----
+ * Build 24 on the iPhone: from 70 s programs found no place 'anywhere' even for 1 MB ("no place for 0-10 MB": sa_main, foundation, hiview,
+ * CollaborationFw std::bad_alloc, security_component reading MAP_FAILED), while the arena had 12 GB free, though in pieces of 896 MB at most;
+ * giving the arena up went only by whole GBs (13 GB of it had been given up, and programs had taken all of that too). 18 s later iOS' own
+ * code found no memory either: Harbor ended with SIGABRT from the Swift runtime (libswiftCore's fatal error under SwiftUI on the main thread).
+ * So from the first small ask that finds no place 'anywhere', programs are placed in the arena only (any size, first fit), what iOS frees
+ * stays iOS', and LIFEBOAT, held 'anywhere' since the start, is given to iOS at that moment. A program that finds no place gets ENOMEM; the
+ * app lives on. */
+#define LIFEBOAT (512ull << 20)
+#define SHORT_ASK (64ull << 20)             /* a greater ask without a place says nothing about the room that is left */
+static uint64_t lifeboat; static _Atomic int short_of_room; static uint64_t short_at, short_placed, short_refused, short_ask; static k_lock short_l = K_LOCK_INIT;
 static bool arena_off(void) {
 #ifdef __linux__
     static int o = -1; if (o < 0) o = getenv("HARBOR_NO_ARENA") != NULL;    /* tests: as build 19 */
@@ -174,6 +185,8 @@ void k_rooms_keep(void) {
             ar.f = malloc(sizeof *ar.f * (size_t)(ar.cap = 64)), ar.f[0] = (k_span){ at, at + len }, ar.n = 1;
         }
         k_say("place for great reservations (ArkTS' heaps, the web engine): %#llx+%llu MB", (unsigned long long)ar.lo, (unsigned long long)(ar.hi - ar.lo) >> 20);
+        if (ar.lo && (lifeboat = (uint64_t)k_port_reserve(0, LIFEBOAT)))
+            k_say("held for iOS itself until programs find no room 'anywhere': %llu MB at %#llx", (unsigned long long)LIFEBOAT >> 20, (unsigned long long)lifeboat);
     }
     tried = true;
     k_unlock_host(&ar_l);
@@ -225,11 +238,11 @@ static void arena_back(uint64_t a, uint64_t b) { arena_back_as(a, b, false); }
  * piece left, while the arena had 26 GB free in one piece): vm_remap 3, mmap ENOMEM, the app of appspawn's that was in could not be taken out,
  * and SceneBoard, settingsdata and the rest stood still for good. COPY_FLOOR stays free for ArkTS' heaps and the web engine. */
 #define COPY_FLOOR (3ull << 30)
-static uint64_t arena_take_copy(uint64_t len) {
+static uint64_t arena_take_copy(uint64_t len, uint64_t floor) {
     uint64_t a = 0, fr = 0;
     k_lock_host(&ar_l);
     for (int i = 0; i < ar.n; i++) fr += ar.f[i].end - ar.f[i].at;
-    if (ar.lo && fr >= len + COPY_FLOOR)
+    if (ar.lo && fr >= len + floor)
         for (int i = ar.n; i-- && !a;) {
             if (ar.f[i].end - ar.f[i].at < len) continue;
             a = ar.f[i].end - len, ar.f[i].end = a;
@@ -301,23 +314,6 @@ static void release(uint64_t a, uint64_t b) {
     arena_back(x, y);
     if (y < b) quarantine(y, b);
 }
-/* Before something else finds no place: the top of the arena's free parts, a GB or more, for everybody. */
-static bool arena_give_up(uint64_t len) {
-    uint64_t n = (len + SLICE - 1) & ~(SLICE - 1), at = 0;
-    k_lock_host(&ar_l);
-    for (int i = ar.n; i-- && !at;) {
-        if (ar.f[i].end - ar.f[i].at < n) continue;
-        at = ar.f[i].end - n, ar.f[i].end = at;
-        if (ar.f[i].end == ar.f[i].at) memmove(&ar.f[i], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n--;
-        if (at + n == ar.hi) ar.hi = at;                          /* no longer the arena's at all */
-    }
-    if (at) ar.given_up += n;
-    k_unlock_host(&ar_l);
-    if (!at) return false;
-    k_say("%llu MB of the place for great reservations given up at %#llx (%llu MB given up in all)", (unsigned long long)n >> 20, (unsigned long long)at, (unsigned long long)ar.given_up >> 20);
-    munmap((void *)at, n);
-    return true;
-}
 void harbor_great_places(char *text, size_t room) {
     k_lock_host(&ar_l);
     uint64_t fr = 0, longest = 0;
@@ -329,6 +325,11 @@ void harbor_great_places(char *text, size_t room) {
     if (k < room) snprintf(text + k, room - k, "; fork copies put aside there: %llu MB now (%llu MB at most), %llu made there, %llu elsewhere",
                            (unsigned long long)ar.copies >> 20, (unsigned long long)ar.copies_peak >> 20, (unsigned long long)ar.copies_n, (unsigned long long)ar.copies_out);
     k_unlock_host(&ar_l);
+    if (atomic_load(&short_of_room)) {
+        size_t k2 = strlen(text);
+        if (k2 < room) snprintf(text + k2, room - k2, "; 'anywhere' had no room for programs (%llu MB asked) %.0f s ago: since then %llu placed in Harbor's own place, %llu refused, %llu MB given to iOS",
+                                 (unsigned long long)short_ask >> 20, (double)(k_now() - short_at) / 1e9, (unsigned long long)short_placed, (unsigned long long)short_refused, (unsigned long long)(lifeboat ? 0 : LIFEBOAT) >> 20);
+    }
     uint64_t again = k_uncopied_again();
     size_t n = strlen(text);
     if (again && n < room) snprintf(text + n, room - n, "; forks refused at once, memory that could not be put aside before: %llu", (unsigned long long)again);
@@ -344,6 +345,36 @@ static void *port_reserve_any(uint64_t len) {
 #endif
     return k_port_reserve(0, len);
 }
+
+static void enter_short(uint64_t len) {
+    k_lock_host(&short_l);
+    if (atomic_load(&short_of_room)) { k_unlock_host(&short_l); return; }
+    short_at = k_now(), short_ask = len;
+    uint64_t boat = lifeboat; lifeboat = 0;
+    atomic_store(&short_of_room, 1);
+    k_unlock_host(&short_l);
+    if (boat) munmap((void *)boat, LIFEBOAT);
+    k_say("'anywhere' has no room for %s[%d]'s %llu MB: programs are placed in Harbor's own place only from now on; %llu MB held for iOS itself given to it",
+          PROC ? PROC->comm : "?", PROC ? PROC->pid : 0, (unsigned long long)len >> 20, (unsigned long long)(boat ? LIFEBOAT : 0) >> 20);
+    k_port_addresses();
+}
+/* A place for a program's mapping that is not fixed (hint: where it asked for it, 0: anywhere): 'anywhere' while there is room, then the
+ * arena alone (above). 0: none. */
+uint64_t k_program_place(uint64_t len, uint64_t hint) {
+    uint64_t a = 0;
+    if (!atomic_load(&short_of_room)) {
+        if (hint && hint % PAGE == 0) { unquarantine(hint, len); a = (uint64_t)k_port_reserve(hint, len); }
+        if (!a) a = (uint64_t)port_reserve_any(len);
+        if (!a && quar_give_up()) a = (uint64_t)port_reserve_any(len);
+        if (a) return a;
+        if (len > SHORT_ASK) return arena_take(len, PAGE);
+        enter_short(len);
+    }
+    a = arena_take(len, PAGE);
+    k_lock_host(&short_l); if (a) short_placed++; else short_refused++; k_unlock_host(&short_l);
+    return a;
+}
+bool k_short_of_room(void) { return atomic_load(&short_of_room) != 0; }
 
 k_memory *k_memory_new(void) {
     k_memory *m = calloc(1, sizeof *m);
@@ -744,9 +775,14 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             kept_place = base != 0;
         }
         if (!base && anon && !shared && !(p & 4) && len >= BIG) base = arena_take(len, !(len & (len - 1)) ? len : PAGE);
-        if (!base && at && at % PAGE == 0) { unquarantine(at, len); base = (uint64_t)k_port_reserve(at, len); }
-        while (!base && !(base = (uint64_t)port_reserve_any(len)) && (quar_give_up() || arena_give_up(len))) { }
-        if (!base) { k_say("%s[%d]: no place for %llu MB", PROC->comm, PROC->pid, (unsigned long long)len >> 20); k_port_addresses(); return -L_ENOMEM; }
+        if (!base) base = k_program_place(len, at);
+        if (!base) {
+            static _Atomic int said;
+            int n = atomic_fetch_add(&said, 1);
+            if (n < 200) k_say("%s[%d]: no place for %llu MB%s", PROC->comm, PROC->pid, (unsigned long long)len >> 20, k_short_of_room() ? " (Harbor's own place is full too)" : "");
+            if (n < 8) k_port_addresses();
+            return -L_ENOMEM;
+        }
     }
     if (len >= 1ull << 30) k_say("%s[%d]: %llu MB of addresses at %#llx, asked for at %#llx", PROC->comm, PROC->pid, (unsigned long long)len >> 20, (unsigned long long)base, (unsigned long long)at);
     k_region r = { .at = base, .len = len, .off = off, .prot = (uint32_t)prot, .shared = shared };
@@ -918,7 +954,7 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
 int64_t k_load(k_memory *m, const k_program *g) {
     uint64_t at = take_kept(g, 0, g->span);
     bool kept_place = at != 0;
-    if (!at) at = (uint64_t)k_port_reserve(0, g->span);
+    if (!at) at = k_program_place(g->span, 0);
     if (!at) return -L_ENOMEM;
     if (!place_program(g, at, g->span, 0, PROT_READ, kept_place) ||
         (g->span > g->code_size && mprotect((void *)(at + g->code_size), g->span - g->code_size, PROT_READ | PROT_WRITE))) {
@@ -1072,7 +1108,8 @@ static uint64_t copy_size(uint64_t at, uint64_t len) { return UP(at + len) - DOW
 static _Atomic int arena_copy_refused;
 static void copy_out(void *arg) {
     copying *c = arg;
-    uint64_t n = copy_size(c->at, c->len), to = arena_take_copy(n);
+    uint64_t n = copy_size(c->at, c->len), to = arena_take_copy(n, COPY_FLOOR);
+    if (!to && k_short_of_room()) to = arena_take_copy(n, 0);          /* 'anywhere' is iOS' now (build 25): the floor is given up first */
     c->why[0] = 0;
     if (to) {
         c->copy = k_port_copy(c->at, c->len, to, c->why);
@@ -1080,6 +1117,7 @@ static void copy_out(void *arg) {
         arena_back_as(to, to + n, true);
         if (atomic_fetch_add(&arena_copy_refused, 1) < 8) k_say("a copy of %#llx+%#llx at Harbor's own place %#llx: %s; tried elsewhere", (unsigned long long)c->at, (unsigned long long)c->len, (unsigned long long)to, c->why);
     }
+    if (k_short_of_room()) { if (!c->why[0]) snprintf(c->why, sizeof c->why, "no room in Harbor's own place, and 'anywhere' is kept for iOS"); c->copy = NULL; return; }
     c->copy = k_port_copy(c->at, c->len, 0, c->why);
     if (!c->copy && quar_give_up()) c->copy = k_port_copy(c->at, c->len, 0, c->why);
 }
