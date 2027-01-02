@@ -48,6 +48,7 @@ DROIDMONY_CLASS(Context) @interface Context : NSObject {
     GLuint copier, copier_vao; GLint copier_swap;
     GLuint program; NSArray<NSString *> *samplers;         /* in use, and which of its textures are external ones */
     GLuint painter; GLint painter_how, painter_size;
+    GLuint paint_from; int paint_w, paint_h;        /* the texture a video's buffer is copied into, kept (build 27) */
 }
 @end
 @implementation Context @end
@@ -444,7 +445,11 @@ static bool paint(Context *c, Image *i, GLuint t) {
         c->painter_how = glGetUniformLocation(c->painter, "how"), c->painter_size = glGetUniformLocation(c->painter, "size");
     }
     GLuint from, f; bool ok; int line;
-    glGenTextures(1, &from), glBindTexture(GL_TEXTURE_2D, from);
+    if (i->surface) glGenTextures(1, &from), glBindTexture(GL_TEXTURE_2D, from);
+    else {                                  /* kept from the picture before: no new texture of 5-10 MB for every picture of a video (build 27) */
+        if (!c->paint_from) glGenTextures(1, &c->paint_from);
+        from = c->paint_from, glBindTexture(GL_TEXTURE_2D, from);
+    }
     if (i->surface) {
         Image *raw = [Image new];
         raw->surface = (IOSurfaceRef)CFRetain(i->surface), raw->w = (int)IOSurfaceGetWidth(i->surface), raw->h = (int)IOSurfaceGetHeight(i->surface);
@@ -455,7 +460,10 @@ static bool paint(Context *c, Image *i, GLuint t) {
         if (ok) {
             GLint row, align, unpack; glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row), glGetIntegerv(GL_UNPACK_ALIGNMENT, &align), glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0), glPixelStorei(GL_UNPACK_ROW_LENGTH, 0), glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i->stride / 4, rows, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, p);
+            /* Harbor's own view of the buffer is there (k_shm_memory, placed in the arena when 'anywhere' is short): build 26's run before
+             * ended 50 ms after one could not be made, with iOS' driver's SIGABRT in this call (Harbor+0x65c9c) */
+            if (c->paint_w == i->stride / 4 && c->paint_h == rows) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, i->stride / 4, rows, GL_BGRA_EXT, GL_UNSIGNED_BYTE, p);
+            else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i->stride / 4, rows, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, p), c->paint_w = i->stride / 4, c->paint_h = rows;
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack), glPixelStorei(GL_UNPACK_ROW_LENGTH, row), glPixelStorei(GL_UNPACK_ALIGNMENT, align);
         }
     }
@@ -469,7 +477,8 @@ static bool paint(Context *c, Image *i, GLuint t) {
         glUniform4i(c->painter_how, (GLint)line, i->video >= 26, i->video & 1, i->h >= 720 || i->w >= 1280), glUniform2i(c->painter_size, i->w, i->h);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
-    glDeleteFramebuffers(1, &f), glDeleteTextures(1, &from);
+    glDeleteFramebuffers(1, &f);
+    if (i->surface) glDeleteTextures(1, &from);
     put_back(&k);
     static _Atomic int told;
     if (!ok && atomic_fetch_add(&told, 1) < 20) k_say("gpu: a picture of a camera or video, %dx%d, cannot be painted: %#x", i->w, i->h, glGetError());

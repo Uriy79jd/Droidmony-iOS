@@ -56,6 +56,7 @@ void harbor_touch(int finger, int phase, int x, int y);     /* 0 down, 1 moved, 
 void harbor_touch_state(char *text, size_t room);    /* touches given and read (input.c) */
 void harbor_share_state(char *text, size_t room);    /* copies of a program that take turns (share.c) */
 void harbor_spawn_state(char *text, size_t room);    /* apps started on their own by appspawn (pipe.c) */
+void harbor_gone_peers(char *text, size_t room);     /* local sockets written to after their other end had gone (pipe.c, build 27) */
 void harbor_button(int code, bool pressed);                 /* 114 volume down, 115 volume up, 116 power, 158 back, 172 home, 640 recent apps */
 /* The cameras: 0 at the back, 1 at the front. Before booting, say how to turn one on, with the size and pictures a second that are wanted, or off
  * (width 0); without this there are none. Then give pictures as the sensor of a phone held upright sees them, the top at the left: brightness, and colour (blue, red) for each 2 by 2 pixels. Any size does. */

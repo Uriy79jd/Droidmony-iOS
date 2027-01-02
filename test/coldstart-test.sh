@@ -5,6 +5,7 @@
 # request into a shared file and execs appspawn -mode app_cold) must work under Harbor.
 #   build 26: "cold boot SET" for the app, the native request unchanged, COLD START OK; after three cold starts that end at once (status 3)
 #   the next request is left as it was; HARBOR_WARM_APPS=1 and the build-25 kernel: not set.
+#   build 27: with Harbor's own place short (HARBOR_TEST_ARENA_FREE_MB=1024) only the apps on the way to the setup screen are flagged.
 #   test/coldstart-test.sh RUN HMOS WORKDIR [ZIG] [OLD_RUN]
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); run=$1; hmos=$2; t=$3; zig=${4:-zig}; old=${5:-}
@@ -32,5 +33,13 @@ if [ -n "$old" ]; then
     one "$old" old
     grep -q "NO COLD START" "$t/out-old.txt" && echo "the old kernel: no cold start (as build 25 on the iPhone)" || { echo "FAIL?: the old kernel set it too"; fails=$((fails + 1)); }
 fi
+# build 27: when Harbor's own place is short, only the apps on the way to the setup screen start on their own
+mkdir -p "$t/tree/system/etc"; : > "$t/tree/system/etc/coldpick"
+rm -rf "$t/sys"; DROIDMONY_PARA="$here/firmware/droidmony.para" "$hmos" --linux "$t/tree" "$t/sys" | head -2
+one "$run" pick HARBOR_TEST_ARENA_FREE_MB=1024
+grep -q "com.example.app type 0: flags 0x40, cold boot not set" "$t/out-pick.txt" || { echo "FAIL: an app off the list started on its own though Harbor's own place was short"; fails=$((fails + 1)); }
+grep -q "com.huawei.hmos.hwstartupguide type 0: flags 0x41, cold boot SET" "$t/out-pick.txt" && grep -q "com.ohos.settingsdata type 0: flags 0x41" "$t/out-pick.txt" && grep -q "inputmethod:inputMethod type 0: flags 0x41" "$t/out-pick.txt" \
+    || { echo "FAIL: the startup guide, settingsdata or the input method did not start on its own"; fails=$((fails + 1)); }
+[ "$(grep -c 'COLD START OK' "$t/out-pick.txt")" = 3 ] || { echo "FAIL: not three cold starts in the pick run"; fails=$((fails + 1)); }
 [ $fails = 0 ] && echo "COLDSTART TEST OK"
 echo "fails: $fails"; exit $fails

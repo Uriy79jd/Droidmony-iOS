@@ -16,10 +16,12 @@ persist.sys.prefork.enable = false
 persist.appspawn.preload = false
 
 # Each script engine reserves addresses for its memory by this size (MB); the stock size for some twenty of them is more than an iPhone app's
-# addresses have to spare (Harbor). 512 since build 26 (768 before): build 25 on the iPhone had Harbor's own place for such reservations
-# 24 GB of 32 in use after 206 s with some 35 apps (43 MB left in one piece; which part was the apps' heaps is inferred). ArkTS keeps its
-# stock largest heap (448 MB, DEFAULT_HEAP_SIZE in ecma_param_configuration.h) for any pool of 448 MB or more.
-persist.ark.heap.poolsize = 512
+# addresses have to spare (Harbor). 256 since build 27 (512 in 26, 768 before): build 26 on the iPhone had 6085 MB of Harbor's own place
+# free but 256-414 MB in one piece, and settingsdata ended at its start 74 times ("mmap failed with error code: Out of memory"): ArkTS'
+# MemMapAllocator reserves twice half the pool in one piece for its non-movable objects (InitializeCompressRegionMap, 512 MB for a pool of
+# 512) and cuts it to one 4 GB window itself. With 256 that piece is 256 MB; the largest heap becomes the pool (ecma_param_configuration.h:
+# "pool is too small, no memory left for worker", maxHeapSize = poolSize), which HarmonyOS' apps here stay far below (inferred).
+persist.ark.heap.poolsize = 256
 
 # ArkCompiler's ahead-of-time code (.an files) cannot run on iOS, which runs no code that was not signed into the app. Which parameter
 # switches it off in HarmonyOS 7 is not known yet; the .an files that convert/image.py cannot rewrap stay plain files (see convert-report.txt).

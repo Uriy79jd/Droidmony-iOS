@@ -178,7 +178,12 @@ void k_rooms_keep(void) {
     static bool tried;
     if (!tried && !arena_off()) {
         tried = true;
-        for (uint64_t len = 32ull << 30; len >= 8ull << 30 && !ar.lo; len >>= 1) {
+        uint64_t most = 32ull << 30, least = 8ull << 30;
+#ifdef __linux__
+        const char *e = getenv("HARBOR_TEST_ARENA_MB");      /* test/arenapieces-test.sh: a small arena, to fill */
+        if (e && atoll(e) > 0) most = least = (uint64_t)atoll(e) << 20;
+#endif
+        for (uint64_t len = most; len >= least && !ar.lo; len >>= 1) {
             uint64_t at = (uint64_t)k_port_reserve(0, len);        /* at a multiple of its size (port_*.c) */
             if (!at) continue;
             ar.lo = at, ar.hi = at + len;
@@ -191,9 +196,48 @@ void k_rooms_keep(void) {
     tried = true;
     k_unlock_host(&ar_l);
 }
-static uint64_t arena_take(uint64_t len, uint64_t align) {
+static void give_held_back(void);
+static uint64_t arena_take_once(uint64_t len, uint64_t align, bool top);
+/* A part of the arena: great reservations first fit from the bottom; programs' smaller mappings (code, heaps, stacks) from the top (build 27),
+ * so that what a great reservation gives back stays one piece for the next (build 26 on the iPhone: 6085 MB of the arena free, the longest
+ * piece 256 MB, and settingsdata's ArkTS heap of 512 MB refused for 74 starts in a row). When nothing fits, the addresses held behind kept
+ * code in the arena are given back to it first, and it is tried once more. */
+static _Atomic uint64_t held_given_back, held_given_back_n, big_anywhere, big_refused;
+static uint64_t arena_take_at(uint64_t len, uint64_t align, bool top) {
+    uint64_t a = arena_take_once(len, align, top);
+    if (!a && ar.lo) { give_held_back(); a = arena_take_once(len, align, top); }
+    return a;
+}
+static bool bottom_only(void) {
+#ifdef __linux__
+    static int b = -1; if (b < 0) b = getenv("HARBOR_TEST_ARENA_BOTTOM") != NULL;     /* tests: every part from the bottom, as build 26 */
+    return b;
+#else
+    return false;
+#endif
+}
+static uint64_t arena_take(uint64_t len, uint64_t align) { return arena_take_at(len, align, len < BIG && align <= PAGE && !bottom_only()); }
+static uint64_t arena_take_once(uint64_t len, uint64_t align, bool top) {
     uint64_t a = 0;
     k_lock_host(&ar_l);
+    if (top) {
+        for (int i = ar.n; i-- && !a;) {
+            uint64_t x = (ar.f[i].end - len) & ~(align - 1);
+            if (ar.f[i].end - ar.f[i].at < len || x < ar.f[i].at) continue;
+            k_span s = ar.f[i];
+            a = x;
+            if (x + len < s.end) {
+                if (ar.n == ar.cap) ar.f = realloc(ar.f, sizeof *ar.f * (size_t)(ar.cap *= 2));
+                memmove(&ar.f[i + 2], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n++;
+                ar.f[i] = (k_span){ s.at, x }, ar.f[i + 1] = (k_span){ x + len, s.end };
+                if (x == s.at) memmove(&ar.f[i], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n--;
+            } else if (x > s.at) ar.f[i].end = x;
+            else memmove(&ar.f[i], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n--;
+        }
+        if (a) ar.in_use += len, ar.peak = MAX(ar.peak, ar.in_use), ar.taken++; else if (ar.lo) ar.refused++;
+        k_unlock_host(&ar_l);
+        return a;
+    }
     for (int i = 0; i < ar.n && !a; i++) {
         uint64_t x = (ar.f[i].at + align - 1) & ~(align - 1);
         if (x < ar.f[i].at || x + len > ar.f[i].end) continue;
@@ -251,6 +295,18 @@ static uint64_t arena_take_copy(uint64_t len, uint64_t floor) {
     if (a) ar.copies += len, ar.copies_peak = MAX(ar.copies_peak, ar.copies), ar.copies_n++; else ar.copies_out++;
     k_unlock_host(&ar_l);
     return a;
+}
+uint64_t k_arena_free(void) {               /* free in the arena, all pieces (pipe.c); without an arena: as if plenty */
+#ifdef __linux__
+    static int64_t fake = -2; if (fake == -2) { const char *e = getenv("HARBOR_TEST_ARENA_FREE_MB"); fake = e ? atoll(e) : -1; }
+    if (fake >= 0) return (uint64_t)fake << 20;
+#endif
+    if (!ar.lo) return ~0ull;
+    uint64_t fr = 0;
+    k_lock_host(&ar_l);
+    for (int i = 0; i < ar.n; i++) fr += ar.f[i].end - ar.f[i].at;
+    k_unlock_host(&ar_l);
+    return fr;
 }
 static bool in_arena(uint64_t a, uint64_t b) { return ar.lo && a >= ar.lo && b <= ar.hi; }
 /* ---- memory a program gave back stays without rights for a while before the host may have it (build 22) ----
@@ -330,6 +386,11 @@ void harbor_great_places(char *text, size_t room) {
         if (k2 < room) snprintf(text + k2, room - k2, "; 'anywhere' had no room for programs (%llu MB asked) %.0f s ago: since then %llu placed in Harbor's own place, %llu refused, %llu MB given to iOS",
                                  (unsigned long long)short_ask >> 20, (double)(k_now() - short_at) / 1e9, (unsigned long long)short_placed, (unsigned long long)short_refused, (unsigned long long)(lifeboat ? 0 : LIFEBOAT) >> 20);
     }
+    if (atomic_load(&held_given_back_n) || atomic_load(&big_anywhere) || atomic_load(&big_refused)) {
+        size_t k3 = strlen(text);
+        if (k3 < room) snprintf(text + k3, room - k3, "; held behind kept code given back to Harbor's own place: %llu MB in %llu places; great reservations placed 'anywhere' beside iOS' room: %llu, refused there: %llu",
+                                 (unsigned long long)atomic_load(&held_given_back) >> 20, (unsigned long long)atomic_load(&held_given_back_n), (unsigned long long)atomic_load(&big_anywhere), (unsigned long long)atomic_load(&big_refused));
+    }
     uint64_t again = k_uncopied_again();
     size_t n = strlen(text);
     if (again && n < room) snprintf(text + n, room - n, "; forks refused at once, memory that could not be put aside before: %llu", (unsigned long long)again);
@@ -358,6 +419,33 @@ static void enter_short(uint64_t len) {
           PROC ? PROC->comm : "?", PROC ? PROC->pid : 0, (unsigned long long)len >> 20, (unsigned long long)(boat ? LIFEBOAT : 0) >> 20);
     k_port_addresses();
 }
+/* ---- room for iOS itself (build 27) ----
+ * Build 26 on the iPhone: 20 s after the start, with the apps started as programs of their own, Harbor's own view of a video buffer found no
+ * place 'anywhere' ("a picture of a camera or video ... cannot be painted"), and 50 ms later iOS' graphics driver ended the app with SIGABRT
+ * inside glTexImage2D (Harbor+0x65c9c, paint() in gpu_apple.m): it found no memory for the upload either (inferred: abort, not a fault). No
+ * program had been refused a place yet, so the 512 MB held for iOS were never given to it. So while programs are placed 'anywhere', Harbor
+ * looks every IOS_LOOK whether a piece of IOS_ROOM is still free there; once not, programs go to the arena only and iOS gets the 512 MB. */
+#define IOS_ROOM (256ull << 20)
+#define IOS_LOOK 200000000ull               /* ns */
+static _Atomic uint64_t ios_looked_at, ios_looks;
+static bool ios_has_room(void) {
+#ifdef __linux__
+    static int64_t mb = -2; if (mb == -2) { const char *e = getenv("HARBOR_TEST_IOS_ROOM_MB"); mb = e ? atoll(e) : -1; }
+    if (mb >= 0) { void *x = k_port_reserve(0, (uint64_t)mb << 20); if (x) munmap(x, (size_t)mb << 20); return x != NULL; }
+#endif
+    void *x = k_port_reserve(0, IOS_ROOM);
+    if (x) munmap(x, IOS_ROOM);
+    return x != NULL;
+}
+static void look_for_ios(uint64_t len) {
+    uint64_t now = k_now(), last = atomic_load(&ios_looked_at);
+    if (now - last < IOS_LOOK || !atomic_compare_exchange_strong(&ios_looked_at, &last, now)) return;
+    atomic_fetch_add(&ios_looks, 1);
+    if (!ios_has_room()) {
+        k_say("'anywhere' has no piece of %llu MB left for iOS itself: programs are placed in Harbor's own place only from now on", (unsigned long long)IOS_ROOM >> 20);
+        enter_short(len);
+    }
+}
 /* A place for a program's mapping that is not fixed (hint: where it asked for it, 0: anywhere): 'anywhere' while there is room, then the
  * arena alone (above). 0: none. */
 uint64_t k_program_place(uint64_t len, uint64_t hint) {
@@ -366,13 +454,23 @@ uint64_t k_program_place(uint64_t len, uint64_t hint) {
         if (hint && hint % PAGE == 0) { unquarantine(hint, len); a = (uint64_t)k_port_reserve(hint, len); }
         if (!a) a = (uint64_t)port_reserve_any(len);
         if (!a && quar_give_up()) a = (uint64_t)port_reserve_any(len);
-        if (a) return a;
+        if (a) { look_for_ios(len); return a; }
         if (len > SHORT_ASK) return arena_take(len, PAGE);
         enter_short(len);
     }
     a = arena_take(len, PAGE);
     k_lock_host(&short_l); if (a) short_placed++; else short_refused++; k_unlock_host(&short_l);
     return a;
+}
+/* A great reservation (no rights yet, ArkTS' heaps) that the arena has no piece for, once 'anywhere' is iOS': it may still have one there,
+ * when IOS_ROOM is left for iOS beside it (build 27; build 26: settingsdata refused 74 times, "no place for 512 MB"). 0: none. */
+static uint64_t big_elsewhere(uint64_t len) {
+    if (!atomic_load(&short_of_room)) return 0;
+    void *a = k_port_reserve(0, len);
+    if (!a) { atomic_fetch_add(&big_refused, 1); return 0; }
+    if (!ios_has_room()) { munmap(a, len); atomic_fetch_add(&big_refused, 1); return 0; }
+    atomic_fetch_add(&big_anywhere, 1);
+    return (uint64_t)a;
 }
 bool k_short_of_room(void) { return atomic_load(&short_of_room) != 0; }
 
@@ -537,6 +635,21 @@ static bool unhold(uint64_t at, uint64_t len) {
     }
     unlock(&kept_l);
     return any;
+}
+/* The arena has no room (build 27): what is held behind kept code inside it is given back to it (that code is then placed again with a
+ * layout of its own the next time, where it cannot have its old one). */
+static void give_held_back(void) {
+    uint64_t bytes = 0, n = 0;
+    lock(&kept_l);
+    for (int i = 0; i < n_kept; i++) {
+        kept_code *k = &kept[i];
+        uint64_t a = k->at + k->len, b = a + k->held;
+        if (!k->held || !in_arena(a, b)) continue;
+        arena_back(a, b);
+        held_bytes -= k->held, bytes += k->held, n++, k->held = 0;
+    }
+    unlock(&kept_l);
+    if (n) atomic_fetch_add(&held_given_back, bytes), atomic_fetch_add(&held_given_back_n, n);
 }
 #ifdef __linux__
 /* Linux tests (HARBOR_DEBUG_KEPT=1, msh.c every 10 s): which programs' code is kept most, in how many places and of which parts */
@@ -774,8 +887,12 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             if (g) base = take_kept(g, o, len);
             kept_place = base != 0;
         }
-        if (!base && anon && !shared && !(p & 4) && len >= BIG) base = arena_take(len, !(len & (len - 1)) ? len : PAGE);
+        /* at a multiple of its size only from a GB on (the web engine's 8 GB); ArkTS' 256-512 MB take a piece of their own size and cut it
+         * themselves (build 27; build 26 put them at multiples of 512 MB, in an arena where the longest free piece was 256-414 MB) */
+        bool great = !base && anon && !shared && !(p & 4) && len >= BIG;
+        if (great) base = arena_take(len, !(len & (len - 1)) && len >= 1ull << 30 ? len : PAGE);
         if (!base) base = k_program_place(len, at);
+        if (!base && great) base = big_elsewhere(len);
         if (!base) {
             static _Atomic int said;
             int n = atomic_fetch_add(&said, 1);
@@ -987,8 +1104,12 @@ int64_t k_madvise(uint64_t at, uint64_t len, int what) {
 }
 
 /* ---- shared memory: ashmem, memfd, dma-buf ---- */
+static void view_gone(void *v, uint64_t size) {
+    uint64_t a = (uint64_t)v, b = a + UP(size);
+    if (in_arena(a, b)) arena_back(a, b); else munmap(v, UP(size));
+}
 static void shm_free(k_shm *s) {
-    if (s->view) munmap(s->view, UP(s->size));
+    if (s->view) view_gone(s->view, s->size);
     if (s->handle >= 0) k_port_shm_free(s->handle);
     if (s->surface) k_port_picture_free(s->surface);
     free(s);
@@ -1018,8 +1139,13 @@ void *k_shm_memory(k_file *f) {
     k_shm *s = f->p;
     lock(&s->l);
     if (!s->view && s->handle >= 0) {
-        uint64_t at = (uint64_t)k_port_reserve(0, UP(s->size));
+        /* Harbor's own view (the graphics driver reads video buffers through it): 'anywhere' while programs may use it, else the arena (build 27:
+         * build 26 found no place for one 20 s after the start, and iOS' driver ended the app right after) */
+        uint64_t at = k_short_of_room() ? 0 : (uint64_t)k_port_reserve(0, UP(s->size));
+        if (!at) { if (!k_short_of_room()) enter_short(UP(s->size)); at = arena_take(UP(s->size), PAGE); }
         if (at && k_port_shm_map(s->handle, at, UP(s->size), 0, PROT_READ | PROT_WRITE)) s->view = (void *)at;
+        else if (at && in_arena(at, at + UP(s->size))) arena_back(at, at + UP(s->size));
+        else if (at) munmap((void *)at, UP(s->size));
     }
     unlock(&s->l);
     return s->view;
@@ -1037,7 +1163,7 @@ int64_t k_shm_resize(k_file *f, uint64_t size) {
     if (old) {
         void *now = size ? k_shm_memory(f) : NULL;
         if (now) memcpy(now, old, MIN(os, size));
-        munmap(old, UP(os));
+        view_gone(old, os);
     }
     if (oh >= 0) k_port_shm_free(oh);
     return 0;

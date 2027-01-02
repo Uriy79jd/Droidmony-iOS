@@ -138,6 +138,26 @@ void k_spawn_cold_ended(const char *comm, int pid, uint64_t lived, int status) {
     if (atomic_fetch_add(&spawn_early_row, 1) + 1 >= 3 && !atomic_exchange(&spawn_warm_again, 1))
         k_say("appspawn: three apps started on their own ended at once in a row: the rest of this run's apps start as copies of appspawn again");
 }
+/* ---- which apps start on their own (build 27) ----
+ * Build 26 on the iPhone: every app started on its own loads all of its libraries at places of its own (a copy shares appspawn's), and on
+ * iOS all programs share one app's addresses: 23 such apps, and 'anywhere' had no room left after 20 s (the run before: iOS' graphics driver
+ * ended Harbor) or 43 s; from 48 s Harbor's own place had no room even for 1 MB ("no place for 1-26 MB": msdp, the device status service
+ * SceneBoard asks for, pasteboard, sa_main), and settingsdata, the settings every app reads, ended at its start 74 times (ArkTS: "mmap
+ * failed with error code: Out of memory" for its 512 MB heap). So only the apps the way to the setup screen and its answers need start on
+ * their own, and any other only while few do and Harbor's own place has room. HARBOR_COLD_APPS=all (Linux tests): every app, as build 26. */
+static const char *const cold_first[] = { "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.ohos.sceneboard", "com.huawei.hmos.inputmethod", "com.ohos.launcher" };
+#define COLD_OTHERS 4                       /* other apps on their own at once */
+#define COLD_ROOM (8ull << 30)              /* and only while the arena has this much free */
+static _Atomic uint64_t spawn_kept_copy;
+uint64_t k_arena_free(void);
+static bool spawn_cold_ok(const char *name) {
+    static int all = -1; if (all < 0) { const char *e = getenv("HARBOR_COLD_APPS"); all = e && !strcmp(e, "all"); }
+    if (all) return true;
+    size_t n = strcspn(name, ":");
+    for (size_t i = 0; i < LEN(cold_first); i++) if (strlen(cold_first[i]) == n && !strncmp(name, cold_first[i], n)) return !k_short_of_room() || k_arena_free() >= (1ull << 30);
+    uint64_t alive = atomic_load(&spawn_cold) - MIN(atomic_load(&spawn_cold), atomic_load(&spawn_ended));
+    return !k_short_of_room() && alive < COLD_OTHERS + LEN(cold_first) && k_arena_free() >= COLD_ROOM;
+}
 static bool to_appspawn(const sock *s) {
     const char *name = s->peer_name + 2; size_t n = strnlen(name, sizeof s->peer_name - 2);
     return s->type == 1 && n >= 9 && !strcmp(name + n - 9, "/AppSpawn");
@@ -151,11 +171,12 @@ static void spawn_on_its_own(uint8_t *d, size_t n) {
     atomic_fetch_add(&spawn_seen, 1);
     memcpy(&tlv_len, d + SPAWN_HEADER, 2), memcpy(&tlv_type, d + SPAWN_HEADER + 2, 2), memcpy(&count, d + SPAWN_HEADER + 4, 4), memcpy(&flags, d + SPAWN_HEADER + 8, 4);
     if (type != 0 || tlv_type != 1 || !count || tlv_len < 12 || warm || atomic_load(&spawn_warm_again)) { atomic_fetch_add(&spawn_other, 1); return; }    /* 0 MSG_APP_SPAWN, 1 TLV_MSG_FLAGS */
+    char name[64]; size_t k = 0; for (; k < sizeof name - 1 && d[20 + k] >= 32 && d[20 + k] < 127; k++) name[k] = (char)d[20 + k];
+    name[k] = 0;
+    if (!spawn_cold_ok(name)) { atomic_fetch_add(&spawn_kept_copy, 1); return; }
     flags |= 1u;                            /* APP_FLAGS_COLD_BOOT */
     memcpy(d + SPAWN_HEADER + 8, &flags, 4);
     atomic_fetch_add(&spawn_cold, 1);
-    char name[64]; size_t k = 0; for (; k < sizeof name - 1 && d[20 + k] >= 32 && d[20 + k] < 127; k++) name[k] = (char)d[20 + k];
-    name[k] = 0;
     lock(&spawn_l); snprintf(spawn_last[spawn_last_n++ % 5], 64, "%s", name); unlock(&spawn_l);
     if (atomic_load(&spawn_cold) <= 40) k_say("appspawn: %s is to start as a program of its own (cold start), not as a copy of appspawn", name);
 }
@@ -164,11 +185,35 @@ void harbor_spawn_state(char *text, size_t room) {
     size_t n = (size_t)snprintf(text, room, "apps asked of appspawn: %llu, %llu of them to start as programs of their own (cold start), %llu other requests; %llu started on their own ended, %llu of them within 15 s badly%s",
                                 (unsigned long long)atomic_load(&spawn_seen), (unsigned long long)atomic_load(&spawn_cold), (unsigned long long)atomic_load(&spawn_other),
                                 (unsigned long long)atomic_load(&spawn_ended), (unsigned long long)atomic_load(&spawn_early), atomic_load(&spawn_warm_again) ? "; copies of appspawn again since three such in a row" : "");
+    if (n < room) n += (size_t)snprintf(text + n, room - n, "; %llu kept as copies (not on the way to the setup screen, or no room)", (unsigned long long)atomic_load(&spawn_kept_copy));
+    if (n > room) n = room;
     for (int i = 0; i < MIN(spawn_last_n, 5) && n + 70 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s%s", i ? ", " : " (the last: ", spawn_last[(spawn_last_n - 1 - i) % 5]);
     if (spawn_last_n && n + 2 < room) snprintf(text + n, room - n, ")");
     unlock(&spawn_l);
 }
 
+/* ---- writes to a socket whose other end has gone (build 27) ----
+ * Build 26 on the iPhone: multimodalinput wrote every touch to its monitors' sockets and got an error each time ("UDSSession Send return
+ * failed", "EventMonitorHandler Send message failed"; it waits and tries again on EAGAIN, so this is another error: EPIPE, the only one
+ * Harbor gives there, when the other end is closed). Which of its clients it was is not in the log; this says who wrote, to whose socket,
+ * and how often. */
+static struct { char from[16], to[16]; int from_pid, to_pid; uint64_t n; } gone_w[6]; static int gone_wn; static _Atomic uint64_t gone_all; static k_lock gone_l = K_LOCK_INIT;
+static void wrote_to_gone(const k_process *p, const sock *to) {
+    atomic_fetch_add(&gone_all, 1);
+    char to_comm[16] = "gone";
+    lock(&k_tasks); k_process *q = k_process_find(to->cred[0]); if (q) snprintf(to_comm, 16, "%s", q->comm); unlock(&k_tasks);
+    lock(&gone_l);
+    int i = 0; while (i < gone_wn && !(gone_w[i].from_pid == p->pid && gone_w[i].to_pid == to->cred[0])) i++;
+    if (i == gone_wn && gone_wn < (int)LEN(gone_w)) { i = gone_wn++; snprintf(gone_w[i].from, 16, "%s", p->comm), gone_w[i].from_pid = p->pid, gone_w[i].to_pid = to->cred[0]; snprintf(gone_w[i].to, 16, "%s", to_comm); }
+    if (i < gone_wn) gone_w[i].n++;
+    unlock(&gone_l);
+}
+void harbor_gone_peers(char *text, size_t room) {
+    lock(&gone_l);
+    size_t n = (size_t)snprintf(text, room, "written to a local socket whose other end was closed: %llu times", (unsigned long long)atomic_load(&gone_all));
+    for (int i = 0; i < gone_wn && n + 90 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s %s[%d] to a socket made by %s[%d] %llu times", i ? "," : ":", gone_w[i].from, gone_w[i].from_pid, gone_w[i].to, gone_w[i].to_pid, (unsigned long long)gone_w[i].n);
+    unlock(&gone_l);
+}
 static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_t nv, k_file **files, int nfile, const int32_t *cred, bool wait, bool quiet) {
     size_t total = 0, done = 0;
     for (uint64_t i = 0; i < nv; i++) total += v[i].iov_len;
@@ -199,6 +244,7 @@ static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_
             int e = K_WAIT(&to->q, deadline, ({ lock(&to->l); bool ok = to->gone || to->deaf || room(to, n); unlock(&to->l); ok; }));
             if (e < 0) { r = e == -L_ETIMEDOUT ? -L_EAGAIN : -RESTART_AGAIN; break; }
         }
+        if (r == -L_EPIPE && to->type != 2) wrote_to_gone(p, to);
         if (r < 0) { free_message(m); if (r == -L_EPIPE) r = done ? (int64_t)done : to->type == 2 ? -L_ECONNREFUSED : broken_pipe(quiet); break; }
         done += n;
     } while (done < total);

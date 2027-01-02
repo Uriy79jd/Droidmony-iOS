@@ -59,21 +59,25 @@ int main(int argc, char **argv) {
     struct sockaddr_un a = { .sun_family = AF_UNIX }; snprintf(a.sun_path, sizeof a.sun_path, SOCK);
     unlink(SOCK);
     if (bind(srv, (struct sockaddr *)&a, sizeof a) || listen(srv, 8)) { printf("BIND FAILED %d\n", errno); return 1; }
+    /* build 27: with /system/etc/coldpick, which apps start on their own when Harbor's own place is short (HARBOR_TEST_ARENA_FREE_MB) */
+    static const char *const pick[] = { "com.example.app", "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.huawei.hmos.inputmethod:inputMethod" };
+    int picking = access("/system/etc/coldpick", F_OK) == 0, total = picking ? 4 : 6;
     pid_t c = fork();
     if (!c) {                                   /* foundation */
         uint8_t b[1024];
-        for (int k = 0; k < 6; k++) {
+        for (int k = 0; k < total; k++) {
             int s = socket(AF_UNIX, SOCK_STREAM, 0);
             if (connect(s, (struct sockaddr *)&a, sizeof a)) { printf("CONNECT FAILED %d\n", errno); _exit(1); }
-            char nm[32]; snprintf(nm, sizeof nm, k >= 2 ? "fail.app%d" : k ? "native.one" : "com.example.app", k);
-            int n = build(b, k == 1 ? 1 : 0, nm);
+            char nm[64]; snprintf(nm, sizeof nm, k >= 2 ? "fail.app%d" : k ? "native.one" : "com.example.app", k);
+            if (picking) snprintf(nm, sizeof nm, "%s", pick[k]);
+            int n = build(b, k == 1 && !picking ? 1 : 0, nm);
             if (write(s, b, (size_t)n) != n) printf("WRITE FAILED %d\n", errno);
             char ack; if (read(s, &ack, 1) != 1) printf("NO ANSWER %d\n", errno);      /* the next request after this one is done */
             close(s);
         }
         _exit(0);
     }
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < total; k++) {
         int s = accept(srv, NULL, NULL);
         uint8_t b[1024]; int n = read_all(s, b, HDR + 28);
         uint32_t type, flags; memcpy(&type, b + 4, 4), memcpy(&flags, b + HDR + 8, 4);

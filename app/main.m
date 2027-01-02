@@ -266,12 +266,13 @@ static void note(void) {
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
-    static char places[3000], storage[700]; harbor_code_places(places, 400), harbor_storage(storage, sizeof storage);
-    { size_t k = strlen(places); places[k++] = ';', places[k++] = ' '; harbor_great_places(places + k, 1400 - k); }
+    static char places[4500], storage[700]; harbor_code_places(places, 400), harbor_storage(storage, sizeof storage);
+    { size_t k = strlen(places); places[k++] = ';', places[k++] = ' '; harbor_great_places(places + k, 2200 - k); }
     /* build 26: appspawn's apps (cold start or copies taking turns) and touches, each on a line of its own */
     { size_t k = strlen(places); places[k++] = '\n'; harbor_spawn_state(places + k, 600);
       k = strlen(places); places[k++] = '\n'; harbor_share_state(places + k, 500);
-      k = strlen(places); places[k++] = '\n'; harbor_touch_state(places + k, sizeof places - k - 1); }
+      k = strlen(places); places[k++] = '\n'; harbor_touch_state(places + k, 900);
+      k = strlen(places); places[k++] = '\n'; harbor_gone_peers(places + k, sizeof places - k - 1); }     /* build 27 */
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n)) memset(&v, 0, sizeof v);
     static char next[NOTES], who[sizeof busy + 1];
