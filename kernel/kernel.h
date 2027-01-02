@@ -234,7 +234,6 @@ k_file *k_shm_new(const char *name, uint64_t size);
 int64_t k_shm_resize(k_file *f, uint64_t size);
 void *k_shm_memory(k_file *f);                               /* our own view of it */
 k_saved *k_save_memory(k_memory *m, k_process *owner);
-extern char k_port_copy_failed[160];                      /* port_*.c: why the last k_port_copy gave nothing */
 int k_restore_memory(k_memory *m, k_saved *saved);            /* how many parts of code could not be placed again (the process must not go on) */
 void k_code_lost(k_process *p, const char *name, uint64_t at);     /* harbor.c: said, and listed for the report */
 void k_forget_saved(k_memory *m, k_saved *saved);
@@ -437,8 +436,11 @@ int64_t k_port_shm_picture(int width, int height, int stride, uint64_t size, voi
 void k_port_picture_free(void *surface);
 void k_port_shm_free(int64_t h);
 bool k_port_shm_map(int64_t h, uint64_t at, uint64_t len, uint64_t off, int prot);
-void *k_port_copy(uint64_t at, uint64_t len);        /* the memory as it is now */
+/* The memory as it is now, at to (a place of Harbor's own, held without rights, UP(at + len) - DOWN(at) long: build 24) or, with to 0, wherever
+ * the host puts it. why (160 bytes) says why it gave nothing. The copy is not given back by the port (mem.c: copy_gone). */
+void *k_port_copy(uint64_t at, uint64_t len, uint64_t to, char *why);
 void k_port_copy_back(void *copy, uint64_t at, uint64_t len);
+void k_port_copy_free(void *copy, uint64_t at, uint64_t len);     /* one the host put wherever it liked */
 uint32_t k_port_name_server(void);          /* an IPv4 address as it goes over the wire, or 0 */
 bool k_port_move(uint64_t from, uint64_t to, uint64_t len);     /* in one step: who reads there sees the old or the new, never nothing */
 uint64_t k_port_trim(uint64_t len);         /* how much of a large empty reservation to really set aside */

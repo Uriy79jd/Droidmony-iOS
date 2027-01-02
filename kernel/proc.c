@@ -184,6 +184,7 @@ int64_t k_kill(int pid, int tid, int sig, int code, uint64_t value) {
         }
     }
     if (sig == 9 && me && pid != me->pid && k_verbose) k_say("%s[%d] kills %d (thread %d)", me->comm, me->pid, pid, tid);  /* who ends whom (apps killed before they say anything) */
+    else if (sig == 9 && me && pid == me->pid && k_verbose) k_say("%s[%d] kills itself (thread %d)", me->comm, me->pid, tid);  /* build 23: nearlink_service, status 9 every ~30 s with no killer said */
     lock(&k_tasks);
     int group = pid == 0 ? me->pgid : pid < -1 ? -pid : 0;
     for (k_process *p = k_processes; p; p = p->next) {

@@ -352,36 +352,40 @@ bool k_port_shm_map(int64_t h, uint64_t at, uint64_t len, uint64_t off, int prot
  * or the copy would not be readable, the copy is made page by page as on Linux (a page that cannot be read stays zero); until build 13 a failed
  * vm_remap left nothing put aside, and the next one in kept the other's memory there. */
 static _Atomic int copies_said;
-static void *copy_by_hand(uint64_t at, uint64_t len) {
-    char *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+static void *copy_by_hand(uint64_t at, uint64_t len, uint64_t to) {
+    char *p = mmap((void *)to, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (to ? MAP_FIXED : 0), -1, 0);
     if (p == MAP_FAILED) return NULL;
     static const char zero[PAGE];
     char *b = malloc(PAGE);
-    if (!b) { munmap(p, len); return NULL; }
+    if (!b) { if (!to) munmap(p, len); return NULL; }
     for (uint64_t i = 0; i < len; i += PAGE) if (k_copy(b, (char *)at + i, PAGE) && memcmp(b, zero, PAGE)) memcpy(p + i, b, PAGE);
     free(b);
     return p;
 }
-void *k_port_copy(uint64_t at, uint64_t len) {
-    vm_address_t a = 0; vm_prot_t now = 0, most = 0;
-    kern_return_t e = vm_remap(ME, &a, len, 0, VM_FLAGS_ANYWHERE, ME, at, TRUE, &now, &most, VM_INHERIT_NONE);
+/* Build 24: to is a place of Harbor's own (mem.c, the arena), held without rights: the copy goes over it in one step. 'Anywhere' on the
+ * iPhone is what is left between the code kept for good and the programs' own, in pieces smaller than a fork's jemalloc heap after a
+ * minute (build 23: vm_remap 3 and mmap ENOMEM for 2 MB, 26 GB free in the arena; the one that was in could never be taken out, and every
+ * other app of appspawn's stood still). */
+void *k_port_copy(uint64_t at, uint64_t len, uint64_t to, char *why) {
+    vm_address_t a = to; vm_prot_t now = 0, most = 0;
+    kern_return_t e = vm_remap(ME, &a, len, 0, to ? VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE : VM_FLAGS_ANYWHERE, ME, at, TRUE, &now, &most, VM_INHERIT_NONE);
     if (!e && (now & VM_PROT_READ)) return (void *)a;
-    if (!e) vm_deallocate(ME, a, len);
+    if (!e && !to) vm_deallocate(ME, a, len);
     if (atomic_fetch_add(&copies_said, 1) < 8) k_say("copying %#llx+%#llx page by page: vm_remap %d, protection %d of %d", (unsigned long long)at, (unsigned long long)len, e, now, most);
-    void *c = copy_by_hand(at, len);
-    if (!c) snprintf(k_port_copy_failed, sizeof k_port_copy_failed, "vm_remap %d (protection %d of %d), then no %llu bytes for a copy by hand (errno %d)", e, now, most, (unsigned long long)len, errno);
+    void *c = copy_by_hand(at, len, to);
+    if (!c) snprintf(why, 160, "vm_remap %d (protection %d of %d), then no %llu bytes for a copy by hand (errno %d)%s", e, now, most, (unsigned long long)len, errno, to ? " at Harbor's own place" : "");
     return c;
 }
 void k_port_copy_back(void *copy, uint64_t at, uint64_t len) {
     /* Back in place, and writable again (the kernel then sets what the program asked for): a copy that kept a piece's read-only protection
-     * would make the program's next write there end it. */
-    if (share(at, copy, len, TRUE) && !vm_protect(ME, at, len, FALSE, VM_PROT_READ | VM_PROT_WRITE)) { vm_deallocate(ME, (vm_address_t)copy, len); return; }
+     * would make the program's next write there end it. The copy itself is given back by mem.c. */
+    if (share(at, copy, len, TRUE) && !vm_protect(ME, at, len, FALSE, VM_PROT_READ | VM_PROT_WRITE)) return;
     if (atomic_fetch_add(&copies_said, 1) < 8) k_say("putting back %#llx+%#llx page by page", (unsigned long long)at, (unsigned long long)len);
     if (mmap((void *)at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED)
         for (uint64_t i = 0; i < len; i += PAGE) k_copy((char *)at + i, (char *)copy + i, PAGE);
     else k_say("cannot put back %#llx+%#llx: %d", (unsigned long long)at, (unsigned long long)len, errno);
-    vm_deallocate(ME, (vm_address_t)copy, len);
 }
+void k_port_copy_free(void *copy, uint64_t at, uint64_t len) { vm_deallocate(ME, (vm_address_t)copy, len); }
 bool k_port_move(uint64_t from, uint64_t to, uint64_t len) {
     if (!share(to, (const void *)from, len, TRUE)) return false;
     vm_deallocate(ME, from, len);

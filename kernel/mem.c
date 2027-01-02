@@ -152,7 +152,7 @@ uint64_t k_uncopied_again(void);
 #define BIG (256ull << 20)                  /* a reservation this great comes from the arena */
 #define SLICE (1ull << 30)
 typedef struct { uint64_t at, end; } k_span;
-static struct { uint64_t lo, hi; k_span *f; int n, cap; uint64_t in_use, peak, given_up, taken, refused, back; } ar;
+static struct { uint64_t lo, hi; k_span *f; int n, cap; uint64_t in_use, peak, given_up, taken, refused, back; uint64_t copies, copies_peak, copies_n, copies_out; } ar;
 static k_lock ar_l = K_LOCK_INIT;
 static bool arena_off(void) {
 #ifdef __linux__
@@ -199,8 +199,8 @@ static uint64_t arena_take(uint64_t len, uint64_t align) {
     return a;
 }
 /* [a, b), inside the arena, given back: held without rights again (over what was there, in one step: nobody else gets it in between) */
-static void arena_back(uint64_t a, uint64_t b) {
-    if (mmap((void *)a, b - a, PROT_NONE, ANON, -1, 0) == MAP_FAILED) { munmap((void *)a, b - a); return; }
+static void arena_back_as(uint64_t a, uint64_t b, bool copy) {
+    if (mmap((void *)a, b - a, PROT_NONE, ANON, -1, 0) == MAP_FAILED) { munmap((void *)a, b - a); if (copy) { k_lock_host(&ar_l); ar.copies -= MIN(ar.copies, b - a); k_unlock_host(&ar_l); } return; }
     k_lock_host(&ar_l);
     int i = 0;
     while (i < ar.n && ar.f[i].end < a) i++;
@@ -214,9 +214,32 @@ static void arena_back(uint64_t a, uint64_t b) {
         memmove(&ar.f[i + 1], &ar.f[i], sizeof *ar.f * (size_t)(ar.n - i)), ar.n++;
         ar.f[i] = (k_span){ a, b };
     }
-    ar.in_use = ar.in_use > b - a ? ar.in_use - (b - a) : 0, ar.back++;
+    if (copy) ar.copies -= MIN(ar.copies, b - a);
+    else ar.in_use = ar.in_use > b - a ? ar.in_use - (b - a) : 0, ar.back++;
     k_unlock_host(&ar_l);
 }
+static void arena_back(uint64_t a, uint64_t b) { arena_back_as(a, b, false); }
+/* ---- a place for what a fork puts aside (build 24) ----
+ * The copies of a process that is out (share.c) come from the top of the arena, where the great reservations (first fit, from the bottom)
+ * come last. On the iPhone 'anywhere' was used up within a minute (build 23: 513.5 GB of the 512 GB of addresses in use after 101 s, no 2 MB
+ * piece left, while the arena had 26 GB free in one piece): vm_remap 3, mmap ENOMEM, the app of appspawn's that was in could not be taken out,
+ * and SceneBoard, settingsdata and the rest stood still for good. COPY_FLOOR stays free for ArkTS' heaps and the web engine. */
+#define COPY_FLOOR (3ull << 30)
+static uint64_t arena_take_copy(uint64_t len) {
+    uint64_t a = 0, fr = 0;
+    k_lock_host(&ar_l);
+    for (int i = 0; i < ar.n; i++) fr += ar.f[i].end - ar.f[i].at;
+    if (ar.lo && fr >= len + COPY_FLOOR)
+        for (int i = ar.n; i-- && !a;) {
+            if (ar.f[i].end - ar.f[i].at < len) continue;
+            a = ar.f[i].end - len, ar.f[i].end = a;
+            if (ar.f[i].end == ar.f[i].at) memmove(&ar.f[i], &ar.f[i + 1], sizeof *ar.f * (size_t)(ar.n - i - 1)), ar.n--;
+        }
+    if (a) ar.copies += len, ar.copies_peak = MAX(ar.copies_peak, ar.copies), ar.copies_n++; else ar.copies_out++;
+    k_unlock_host(&ar_l);
+    return a;
+}
+static bool in_arena(uint64_t a, uint64_t b) { return ar.lo && a >= ar.lo && b <= ar.hi; }
 /* ---- memory a program gave back stays without rights for a while before the host may have it (build 22) ----
  * Programs and Harbor share one address space, and the host reuses freed addresses first: a program's stale pointer into memory it had
  * unmapped then wrote into whatever of Harbor's came there (builds 20/21 on the iPhone: a host thread's saved x21, Harbor+0x35704). Held
@@ -302,6 +325,9 @@ void harbor_great_places(char *text, size_t room) {
     snprintf(text, room, "great reservations: %llu MB in use (%llu MB at most), %llu MB free (%llu MB in one piece), %llu given, %llu refused, %llu MB given up",
              (unsigned long long)ar.in_use >> 20, (unsigned long long)ar.peak >> 20, (unsigned long long)fr >> 20, (unsigned long long)longest >> 20,
              (unsigned long long)ar.taken, (unsigned long long)ar.refused, (unsigned long long)ar.given_up >> 20);
+    size_t k = strlen(text);
+    if (k < room) snprintf(text + k, room - k, "; fork copies put aside there: %llu MB now (%llu MB at most), %llu made there, %llu elsewhere",
+                           (unsigned long long)ar.copies >> 20, (unsigned long long)ar.copies_peak >> 20, (unsigned long long)ar.copies_n, (unsigned long long)ar.copies_out);
     k_unlock_host(&ar_l);
     uint64_t again = k_uncopied_again();
     size_t n = strlen(text);
@@ -1041,25 +1067,49 @@ const k_ops k_program_ops = { .name = "program", .read = program_read, .seek = s
 
 /* ---- fork ----
  * What a process has while a copy of it, or the one it was copied from, uses the same addresses (share.c). */
-typedef struct { uint64_t at, len; void *copy; } copying;
-static void copy_out(void *arg) { copying *c = arg; c->copy = k_port_copy(c->at, c->len); if (!c->copy && quar_give_up()) c->copy = k_port_copy(c->at, c->len); }
-
+typedef struct { uint64_t at, len; void *copy; char why[160]; } copying;
+static uint64_t copy_size(uint64_t at, uint64_t len) { return UP(at + len) - DOWN(at); }       /* whole host pages, as the ports make it */
+static _Atomic int arena_copy_refused;
+static void copy_out(void *arg) {
+    copying *c = arg;
+    uint64_t n = copy_size(c->at, c->len), to = arena_take_copy(n);
+    c->why[0] = 0;
+    if (to) {
+        c->copy = k_port_copy(c->at, c->len, to, c->why);
+        if (c->copy) return;
+        arena_back_as(to, to + n, true);
+        if (atomic_fetch_add(&arena_copy_refused, 1) < 8) k_say("a copy of %#llx+%#llx at Harbor's own place %#llx: %s; tried elsewhere", (unsigned long long)c->at, (unsigned long long)c->len, (unsigned long long)to, c->why);
+    }
+    c->copy = k_port_copy(c->at, c->len, 0, c->why);
+    if (!c->copy && quar_give_up()) c->copy = k_port_copy(c->at, c->len, 0, c->why);
+}
+/* A copy goes: back into the arena where it was made there, else to the host. */
+static void copy_gone(void *copy, uint64_t at, uint64_t len) {
+    uint64_t a = DOWN((uint64_t)copy), n = copy_size(at, len);
+    if (in_arena(a, a + n)) arena_back_as(a, a + n, true); else k_port_copy_free(copy, at, len);
+}
 static _Atomic int odd_saves;
-char k_port_copy_failed[160];
-/* A part that could not be put aside once is not tried again for the same process: it asks again and again (build 20 on the iPhone:
- * taticSubscriber forked every 2.5 ms, each time copying 19 MB of libohosffmpeg.z.so's data in vain and saying so). Its fork fails at once. */
-static struct { int pid; uint64_t at, len; uint64_t n; } uncopied[32]; static int uncopied_next; static k_lock uncopied_l = K_LOCK_INIT;
-static bool failed_before(int pid, uint64_t at, uint64_t len) {
-    bool r = false;
+/* A part that could not be put aside once is not tried again for the same process for a second: it asks again and again (build 20 on the
+ * iPhone: taticSubscriber forked every 2.5 ms, each time copying 19 MB of libohosffmpeg.z.so's data in vain and saying so). Its fork fails at
+ * once. After a second it is tried again, unsaid: until build 23 never again, so the app of appspawn's that was in when a copy failed stayed in
+ * for good (build 23: mos.superdevice, before it settingsdata; 43,431 refusals in 101 s; SceneBoard and every other app stood still). */
+#define UNCOPIED_FOR 1000000000ull
+static struct { int pid; uint64_t at, len; uint64_t n, when; } uncopied[32]; static int uncopied_next; static k_lock uncopied_l = K_LOCK_INIT;
+static int failed_before(int pid, uint64_t at, uint64_t len) {        /* 0: never, 1: a moment ago (refused at once), 2: a while ago (tried again) */
+    int r = 0;
+    uint64_t now = k_now();
     lock(&uncopied_l);
-    for (size_t i = 0; i < LEN(uncopied); i++) if (uncopied[i].pid == pid && uncopied[i].at == at && uncopied[i].len == len) { uncopied[i].n++, r = true; break; }
+    for (size_t i = 0; i < LEN(uncopied); i++) if (uncopied[i].pid == pid && uncopied[i].at == at && uncopied[i].len == len) {
+        if (now - uncopied[i].when < UNCOPIED_FOR) uncopied[i].n++, r = 1; else uncopied[i].when = now, r = 2;
+        break;
+    }
     unlock(&uncopied_l);
     return r;
 }
 static void failed_now(int pid, uint64_t at, uint64_t len) {
     lock(&uncopied_l);
     int i = uncopied_next; uncopied_next = (uncopied_next + 1) % (int)LEN(uncopied);
-    uncopied[i].pid = pid, uncopied[i].at = at, uncopied[i].len = len, uncopied[i].n = 1;
+    uncopied[i].pid = pid, uncopied[i].at = at, uncopied[i].len = len, uncopied[i].n = 1, uncopied[i].when = k_now();
     unlock(&uncopied_l);
 }
 uint64_t k_uncopied_again(void) { uint64_t n = 0; lock(&uncopied_l); for (size_t i = 0; i < LEN(uncopied); i++) if (uncopied[i].n > 1) n += uncopied[i].n - 1; unlock(&uncopied_l); return n; }
@@ -1076,10 +1126,10 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
         if (((m->r[i].prot & 3) != 3 && !ro) || m->r[i].shared) continue;
         if (((m->r[i].at | m->r[i].len) & (PAGE - 1)) && atomic_fetch_add(&odd_saves, 1) < 12)      /* a part of a host page: the iPhone's copy takes the whole page */
             k_say("%s[%d]: saves %#llx+%#llx %s (not whole pages of the host)", owner->comm, owner->pid, (unsigned long long)m->r[i].at, (unsigned long long)m->r[i].len, m->r[i].name ? m->r[i].name : m->r[i].obj ? "program" : "-");
-        copying c = { m->r[i].at, m->r[i].len, NULL };
-        bool again = failed_before(owner->pid, c.at, c.len);
-        k_port_copy_failed[0] = 0;
-        if (again) { }
+        copying c = { m->r[i].at, m->r[i].len, NULL, "" };
+        int before = failed_before(owner->pid, c.at, c.len);
+        bool again = before != 0;
+        if (before == 1) { }
         else if (!k_try(copy_out, &c)) { k_say("%s[%d]: cannot save %#llx+%#llx %s", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : ""); c.copy = NULL; }
         {
             s->copy[i] = c.copy;
@@ -1089,10 +1139,10 @@ k_saved *k_save_memory(k_memory *m, k_process *owner) {
             if (!c.copy) {
                 if (!again) {
                     failed_now(owner->pid, c.at, c.len);
-                    k_say("%s[%d]: no copy of %#llx+%#llx %s (prot %u): it cannot be put aside (%s), so the copy is not made; asked again, it fails at once, unsaid", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "",
-                          m->r[i].prot & 7, k_port_copy_failed[0] ? k_port_copy_failed : "the copy faulted");
+                    k_say("%s[%d]: no copy of %#llx+%#llx %s (prot %u): it cannot be put aside (%s), so the copy is not made; asked again within a second, it fails at once, later it is tried again, unsaid", owner->comm, owner->pid, (unsigned long long)c.at, (unsigned long long)c.len, m->r[i].name ? m->r[i].name : "",
+                          m->r[i].prot & 7, c.why[0] ? c.why : "the copy faulted");
                 }
-                for (int k = 0; k < i; k++) if (s->copy[k]) munmap(s->copy[k], s->r[k].len);
+                for (int k = 0; k < i; k++) if (s->copy[k]) copy_gone(s->copy[k], s->r[k].at, s->r[k].len);
                 for (int k = 0; k <= i; k++) drop(&s->r[k]);          /* only those made so far (part() above) */
                 free(s->r), free(s->copy), free(s);
                 unlock(&m->l);
@@ -1121,7 +1171,7 @@ void k_forget_saved(k_memory *m, k_saved *s) {
         }
         if (at < end) unmap(m, at, end, m->out, &s->r[i]);
     }
-    for (int i = 0; i < s->n; i++) { drop(&s->r[i]); if (s->copy[i]) { munmap(s->copy[i], s->r[i].len); k_journal("unsaved", (uint64_t)s->copy[i], s->r[i].len, 0, "forgotten"); } }
+    for (int i = 0; i < s->n; i++) { drop(&s->r[i]); if (s->copy[i]) { copy_gone(s->copy[i], s->r[i].at, s->r[i].len); k_journal("unsaved", (uint64_t)s->copy[i], s->r[i].len, 0, "forgotten"); } }
     unlock(&m->l);
     free(s->r), free(s->copy), free(s);
 }
@@ -1149,6 +1199,7 @@ int k_restore_memory(k_memory *m, k_saved *s) {
         if (s->copy[i]) {
             if (mprotect((void *)r->at, r->len, PROT_READ | PROT_WRITE)) zero(r->at, r->len, PROT_READ | PROT_WRITE);
             k_port_copy_back(s->copy[i], r->at, r->len);
+            copy_gone(s->copy[i], r->at, r->len);
             k_journal("unsaved", (uint64_t)s->copy[i], r->len, 0, "put back at %#llx for %s[%d]", (unsigned long long)r->at, s->owner->comm, s->owner->pid);
             if ((r->prot & 3) != 3 && DOWN(r->at + r->len) > UP(r->at)) mprotect((void *)UP(r->at), DOWN(r->at + r->len) - UP(r->at), (int)(r->prot & 3));
         } else if (!intact[i] && r->obj && !r->shared && r->off < ((const k_program *)r->obj)->code_size) {    /* code, and what is read-only beside it */

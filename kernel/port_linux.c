@@ -111,21 +111,24 @@ bool k_port_shm_map(int64_t h, uint64_t at, uint64_t len, uint64_t off, int prot
 }
 /* HARBOR_COPY_WHOLE=1: as on the iPhone, where vm_remap copies and puts back whole 16 KiB pages (port_apple.c), not only the region's own 4 KiB */
 static bool copy_whole(void) { static int w = -1; if (w < 0) w = getenv("HARBOR_COPY_WHOLE") != NULL; return w; }
-void *k_port_copy(uint64_t at, uint64_t len) {
+void *k_port_copy(uint64_t at, uint64_t len, uint64_t to, char *why) {
     uint64_t from = copy_whole() ? DOWN(at) : at, n = copy_whole() ? UP(at + len) - from : len;
-    char *p = mmap(NULL, n, PROT_READ | PROT_WRITE, NEVER, -1, 0);
-    if (p == MAP_FAILED) { snprintf(k_port_copy_failed, sizeof k_port_copy_failed, "no %llu bytes for a copy (errno %d)", (unsigned long long)n, errno); return NULL; }
+    char *p = mmap((void *)to, n, PROT_READ | PROT_WRITE, NEVER | (to ? MAP_FIXED : 0), -1, 0);
+    if (p == MAP_FAILED) { snprintf(why, 160, "no %llu bytes for a copy (errno %d)%s", (unsigned long long)n, errno, to ? " at Harbor's own place" : ""); return NULL; }
     static const char zero[4096];
     char b[4096];                           /* a mapped file may end before its last page does */
     for (uint64_t i = 0; i < n; i += 4096) if (k_copy(b, (char *)from + i, 4096) && memcmp(b, zero, 4096)) memcpy(p + i, b, 4096);
     return p + (at - from);
 }
-void k_port_copy_back(void *copy, uint64_t at, uint64_t len) {
+void k_port_copy_back(void *copy, uint64_t at, uint64_t len) {         /* the copy itself is given back by mem.c (copy_gone) */
     uint64_t from = copy_whole() ? DOWN(at) : at, n = copy_whole() ? UP(at + len) - from : len;
     char *c = (char *)copy - (at - from);
     char b[4096];
     for (uint64_t i = 0; i < n; i += 4096) if (k_copy(b, (char *)from + i, 4096) && memcmp(b, c + i, 4096)) k_copy((char *)from + i, c + i, 4096);
-    munmap(c, n);
+}
+void k_port_copy_free(void *copy, uint64_t at, uint64_t len) {
+    uint64_t from = copy_whole() ? DOWN(at) : at, n = copy_whole() ? UP(at + len) - from : len;
+    munmap((char *)copy - (at - from), n);
 }
 bool k_port_move(uint64_t from, uint64_t to, uint64_t len) { return mremap((void *)from, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to) != MAP_FAILED; }
 uint64_t k_port_trim(uint64_t len) { return len; }
