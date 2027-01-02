@@ -94,7 +94,7 @@ static void show_log(const k_process *from, const char *d, size_t n) {
         text[o] = 0;
         char line[1100]; snprintf(line, sizeof line, "log %s[%d] %c ?: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], text);
         k_say("%s", line);
-        if (from->fresh) k_app_said(from, line);
+        if (from->fresh || from->cold_app) k_app_said(from, line);
         return;
     }
     if (32 + tag <= n && d[32 + tag - 1] == 0 && (28 + tag > n || d[28 + tag - 1] != 0)) at = 32;
@@ -107,7 +107,66 @@ static void show_log(const k_process *from, const char *d, size_t n) {
     text[o] = 0;
     char line[1100]; snprintf(line, sizeof line, "log %s[%d] %c %.*s: %s", from->comm, from->pid, "???DIWEF"[kind >> 7 & 7], (int)tag - 1, d + at, text);
     k_say("%s", line);
-    if (from->fresh) k_app_said(from, line);
+    if (from->fresh || from->cold_app) k_app_said(from, line);
+}
+
+/* ---- every app of appspawn's gets a program of its own (build 26) ----
+ * A copy made by fork keeps its parent's addresses, and on iOS all programs share one app's addresses: so appspawn and the apps it copies
+ * take turns (share.c), one in, the others standing still with their memory put aside. Build 25 on the iPhone: some 35 apps in one such
+ * group; every app copied after the first minute stood still with 3 threads from its start on and said nothing (the startup guide among
+ * them: its MainAbility past its time limit, 48 s); SceneBoard's EngineServiceAbility past its limit too; iOS counted 90 s of processor
+ * time in 161 s while HarmonyOS' programs used 10-37% of one core; the fork copies and the apps' reservations filled Harbor's own place
+ * (24 GB of 32 in use, 43 MB in one piece). appspawn can start an app as a program of its own instead (cold start: the child writes the
+ * request to /data/service/el1/startup/appspawn/ and runs /system/bin/appspawn -mode app_cold; OpenHarmony startup_appspawn
+ * appspawn_server.c AppSpawnChild, appspawn_service.c AppSpawnColdStartApp), when the request has APP_FLAGS_COLD_BOOT (index 0 of the
+ * flags) and startup.appspawn.cold.boot is true (firmware/droidmony.para; SpawnGetSpawningFlag). The ability manager sets that flag only
+ * for 'aa start -C'. So Harbor sets it in each MSG_APP_SPAWN request on its way to appspawn's socket; if the cold start cannot be made,
+ * appspawn starts the app as before ("cold start fail, to start normal"). HARBOR_WARM_APPS=1 (Linux tests): as build 25. */
+#define SPAWN_MAGIC 0xEF201234u
+#define SPAWN_HEADER 276u                   /* magic, type, length, id, tlv count, process name[256] (appspawn_msg.h, pack(4)) */
+static _Atomic uint64_t spawn_cold, spawn_seen, spawn_other; static char spawn_last[5][64]; static int spawn_last_n; static k_lock spawn_l = K_LOCK_INIT;
+/* An app started on its own that ends within 15 s, with a status other than 0 or by a signal: three such in a row (nothing in between that
+ * lived longer) and the rest of this run's apps start as copies again, as in build 25 (the cold start of HUAWEI's appspawn is not proven on
+ * the iPhone; an app that never starts would be worse than a slow one). */
+static _Atomic int spawn_warm_again, spawn_early_row; static _Atomic uint64_t spawn_ended, spawn_early;
+void k_spawn_cold_ended(const char *comm, int pid, uint64_t lived, int status) {
+    atomic_fetch_add(&spawn_ended, 1);
+    bool early = lived < 15000000000ull && status != 0;
+    if (!early) { atomic_store(&spawn_early_row, 0); return; }
+    atomic_fetch_add(&spawn_early, 1);
+    k_say("appspawn: %s[%d], started as a program of its own, ended after %.1f s, %s %d", comm, pid, (double)lived / 1e9, status & 127 ? "signal" : "status", status & 127 ? status & 127 : status >> 8 & 255);
+    if (atomic_fetch_add(&spawn_early_row, 1) + 1 >= 3 && !atomic_exchange(&spawn_warm_again, 1))
+        k_say("appspawn: three apps started on their own ended at once in a row: the rest of this run's apps start as copies of appspawn again");
+}
+static bool to_appspawn(const sock *s) {
+    const char *name = s->peer_name + 2; size_t n = strnlen(name, sizeof s->peer_name - 2);
+    return s->type == 1 && n >= 9 && !strcmp(name + n - 9, "/AppSpawn");
+}
+static void spawn_on_its_own(uint8_t *d, size_t n) {
+    static int warm = -1; if (warm < 0) warm = getenv("HARBOR_WARM_APPS") != NULL;
+    uint32_t magic, type, len; uint16_t tlv_len, tlv_type; uint32_t count, flags;
+    if (n < SPAWN_HEADER + 12) return;
+    memcpy(&magic, d, 4), memcpy(&type, d + 4, 4), memcpy(&len, d + 8, 4);
+    if (magic != SPAWN_MAGIC) return;
+    atomic_fetch_add(&spawn_seen, 1);
+    memcpy(&tlv_len, d + SPAWN_HEADER, 2), memcpy(&tlv_type, d + SPAWN_HEADER + 2, 2), memcpy(&count, d + SPAWN_HEADER + 4, 4), memcpy(&flags, d + SPAWN_HEADER + 8, 4);
+    if (type != 0 || tlv_type != 1 || !count || tlv_len < 12 || warm || atomic_load(&spawn_warm_again)) { atomic_fetch_add(&spawn_other, 1); return; }    /* 0 MSG_APP_SPAWN, 1 TLV_MSG_FLAGS */
+    flags |= 1u;                            /* APP_FLAGS_COLD_BOOT */
+    memcpy(d + SPAWN_HEADER + 8, &flags, 4);
+    atomic_fetch_add(&spawn_cold, 1);
+    char name[64]; size_t k = 0; for (; k < sizeof name - 1 && d[20 + k] >= 32 && d[20 + k] < 127; k++) name[k] = (char)d[20 + k];
+    name[k] = 0;
+    lock(&spawn_l); snprintf(spawn_last[spawn_last_n++ % 5], 64, "%s", name); unlock(&spawn_l);
+    if (atomic_load(&spawn_cold) <= 40) k_say("appspawn: %s is to start as a program of its own (cold start), not as a copy of appspawn", name);
+}
+void harbor_spawn_state(char *text, size_t room) {
+    lock(&spawn_l);
+    size_t n = (size_t)snprintf(text, room, "apps asked of appspawn: %llu, %llu of them to start as programs of their own (cold start), %llu other requests; %llu started on their own ended, %llu of them within 15 s badly%s",
+                                (unsigned long long)atomic_load(&spawn_seen), (unsigned long long)atomic_load(&spawn_cold), (unsigned long long)atomic_load(&spawn_other),
+                                (unsigned long long)atomic_load(&spawn_ended), (unsigned long long)atomic_load(&spawn_early), atomic_load(&spawn_warm_again) ? "; copies of appspawn again since three such in a row" : "");
+    for (int i = 0; i < MIN(spawn_last_n, 5) && n + 70 < room; i++) n += (size_t)snprintf(text + n, room - n, "%s%s", i ? ", " : " (the last: ", spawn_last[(spawn_last_n - 1 - i) % 5]);
+    if (spawn_last_n && n + 2 < room) snprintf(text + n, room - n, ")");
+    unlock(&spawn_l);
 }
 
 static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_t nv, k_file **files, int nfile, const int32_t *cred, bool wait, bool quiet) {
@@ -130,6 +189,7 @@ static int64_t send(k_file *f, sock *s, sock *to, const struct iovec *v, uint64_
             if (vat == v[vi].iov_len) vi++, vat = 0;
         }
         if (r < 0) { free_message(m); break; }
+        if (!done && to_appspawn(s)) spawn_on_its_own((uint8_t *)m->data, n);
         if (cred) memcpy(m->cred, cred, 12); else m->cred[0] = p->pid, m->cred[1] = (int32_t)p->euid, m->cred[2] = (int32_t)p->egid;
         if (k_verbose && s->type == 2 && n > 28 && strstr(to->name + 2, "hilogInput")) show_log(p, m->data, n);
         m->token[0] = t->token, m->token[1] = t->first_token;

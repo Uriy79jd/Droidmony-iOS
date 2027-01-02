@@ -1,6 +1,7 @@
 /* The touch screen and the buttons: /dev/input/event0 and event1. */
 #include "kernel.h"
 #include "harbor.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -8,11 +9,12 @@
 enum { EV_SYN, EV_KEY, EV_REL, EV_ABS };
 enum { TOUCH = 0x14a, ABS_X = 0, ABS_Y = 1, SLOT = 0x2f, POS_X = 0x35, POS_Y = 0x36, TRACK = 0x39, FINGERS = 10 };
 typedef struct { uint64_t when; uint16_t type, code; int32_t value; } event;
-typedef struct opened { struct opened *next; int which; bool wall; k_queue q; event e[1024]; unsigned in, out; } opened;
+typedef struct opened { struct opened *next; int which; bool wall; k_queue q; event e[1024]; unsigned in, out; uint64_t got, lost; char who[24]; int pid; } opened;
 static opened *all;
 static k_lock l = K_LOCK_INIT;
 static struct { int id, x, y; } finger[FINGERS] = { [0 ... FINGERS - 1] = { -1, 0, 0 } };
 static int slot, next_id = 1, down, width = 720, height = 1280;
+static uint64_t touches, touch_events, nobody;          /* for the report (harbor_touch_state) */
 static uint8_t keys[96];                    /* a bit for each that is held */
 static const int buttons[] = { 114, 115, 116, 158, 172, 640 };        /* quieter, louder, power, back, home, recent apps */
 static const char *const names[] = { "Harbor touch screen", "Harbor buttons" };
@@ -20,7 +22,14 @@ static const char *const names[] = { "Harbor touch screen", "Harbor buttons" };
 void k_input_size(int w, int h) { width = w, height = h; }
 
 static void put(int which, const event *e, int n) {        /* with l held */
-    for (opened *o = all; o; o = o->next) if (o->which == which) for (int i = 0; i < n && o->in - o->out < LEN(o->e); i++) o->e[o->in++ % LEN(o->e)] = e[i];
+    bool any = false;
+    for (opened *o = all; o; o = o->next) if (o->which == which) {
+        any = true;
+        int i = 0;
+        for (; i < n && o->in - o->out < LEN(o->e); i++) o->e[o->in++ % LEN(o->e)] = e[i];
+        o->lost += (uint64_t)(n - i);
+    }
+    if (!which) touch_events += (uint64_t)n, nobody += any ? 0 : 1;
 }
 static void wake(int which) {
     lock(&l);
@@ -35,6 +44,7 @@ void harbor_touch(int f, int phase, int x, int y) {
     lock(&l);
     if (phase ? finger[f].id < 0 : finger[f].id >= 0) { unlock(&l); return; }
     if (slot != f) ADD(EV_ABS, SLOT, slot = f);
+    if (!phase) touches++;
     if (phase == 2) { finger[f].id = -1; ADD(EV_ABS, TRACK, -1); if (!--down) ADD(EV_KEY, TOUCH, 0); }
     else {
         if (!phase) { ADD(EV_ABS, TRACK, finger[f].id = next_id++ & 0xFFFF); if (!down++) ADD(EV_KEY, TOUCH, 1); }
@@ -73,6 +83,7 @@ static int64_t input_read(k_file *f, void *to, uint64_t n, int64_t at) {
         unlock(&l);
         if (!any) break;
         if (o->wall) e.when += wall;
+        lock(&l); o->got++; if (!o->pid && PROC) o->pid = PROC->pid, snprintf(o->who, sizeof o->who, "%s", PROC->comm); unlock(&l);
         struct { uint64_t sec, usec; uint16_t type, code; int32_t value; } out = { e.when / 1000000000, e.when % 1000000000 / 1000, e.type, e.code, e.value };
         if (!k_copy((char *)to + done, &out, 24)) return -L_EFAULT;
     }
@@ -139,4 +150,14 @@ int64_t k_input_open(int which, k_file **out) {
     unlock(&l);
     *out = k_file_new(&input_ops, o, 2);
     return 0;
+}
+
+/* For the report: touches given to HarmonyOS, and who read them from the touch screen (multimodalinput's mmi_service on a phone). */
+void harbor_touch_state(char *text, size_t room) {
+    size_t n = 0;
+    lock(&l);
+    n += (size_t)snprintf(text, room, "touch: %llu fingers put down, %llu events for the touch screen (%llu with nobody reading it)", (unsigned long long)touches, (unsigned long long)touch_events, (unsigned long long)nobody);
+    for (opened *o = all; o && n + 120 < room; o = o->next) if (!o->which)
+        n += (size_t)snprintf(text + n, room - n, "; read by %s[%d]: %llu events, %llu left unread now, %llu lost (queue full)", o->pid ? o->who : "nobody yet", o->pid, (unsigned long long)o->got, (unsigned long long)(o->in - o->out), (unsigned long long)o->lost);
+    unlock(&l);
 }

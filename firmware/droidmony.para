@@ -3,15 +3,23 @@
 # (firmware/layout.py, Identity.cmdline in Droidmony), not from here.
 
 # Every app gets a program of its own from the start, rather than a copy of appspawn: a copy keeps its addresses, and on iOS all programs share
-# the addresses of one app (Harbor).
+# the addresses of one app (Harbor). This switch alone does not do it: appspawn starts an app on its own (cold start: execs appspawn -mode
+# app_cold) only when the request also has APP_FLAGS_COLD_BOOT, which the ability manager sets only for 'aa start -C'. Until build 25 no app
+# got one (the iPhone's reports: every app "a copy of appspawn ... without a program of its own"); from build 26 Harbor sets the flag in each
+# app's request on its way to appspawn (kernel/pipe.c).
 startup.appspawn.cold.boot = true
+# How long appspawn waits for an app started on its own to say it is ready (stock 10 s for a cold start, COLD_CHILD_RESPONSE_TIMEOUT;
+# GetSpawnTimeout reads this const for cold starts, and takes no number below the stock one): the app loads appspawn's libraries anew first.
+const.appspawn.reqMgr.asanTimeout = 20
 startup.appspawn.dfx.root.preload = true
 persist.sys.prefork.enable = false
 persist.appspawn.preload = false
 
 # Each script engine reserves addresses for its memory by this size (MB); the stock size for some twenty of them is more than an iPhone app's
-# addresses have to spare (Harbor).
-persist.ark.heap.poolsize = 768
+# addresses have to spare (Harbor). 512 since build 26 (768 before): build 25 on the iPhone had Harbor's own place for such reservations
+# 24 GB of 32 in use after 206 s with some 35 apps (43 MB left in one piece; which part was the apps' heaps is inferred). ArkTS keeps its
+# stock largest heap (448 MB, DEFAULT_HEAP_SIZE in ecma_param_configuration.h) for any pool of 448 MB or more.
+persist.ark.heap.poolsize = 512
 
 # ArkCompiler's ahead-of-time code (.an files) cannot run on iOS, which runs no code that was not signed into the app. Which parameter
 # switches it off in HarmonyOS 7 is not known yet; the .an files that convert/image.py cannot rewrap stay plain files (see convert-report.txt).

@@ -4,6 +4,7 @@
  * within a millisecond and nobody notices. For the others a thread here looks whether the one that is in sleeps while another has something to
  * do, and exchanges them. */
 #include "kernel.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -16,6 +17,7 @@ static k_thread *keeper;                    /* the thread that does this; also w
 static pthread_mutex_t poke_m = PTHREAD_MUTEX_INITIALIZER;         /* after every other lock */
 static pthread_cond_t poke_c = PTHREAD_COND_INITIALIZER;
 static bool poked;
+static _Atomic uint64_t exchanges, exchange_ns, exchange_most, refusals;     /* for the report (harbor_share_state) */
 
 void k_share_poke(void) {
     pthread_mutex_lock(&poke_m);
@@ -76,9 +78,11 @@ static uint64_t look(k_memory *m) {
         if (!sleeps(p)) m->rests = 0; else if (!m->rests) m->rests = now;
         /* An exchange that takes long must be worth it: most of the time has to be left for the programs. */
         if (p->pins || !((m->rests && now - m->rests >= MAX(REST, m->cost / 4)) || now - p->since >= MAX(QUANTUM, m->cost * 8))) return now + REST;
-        if (!take_out(m, p)) return k_now() + REST;
+        if (!take_out(m, p)) { atomic_fetch_add(&refusals, 1); return k_now() + REST; }
         bring_in(m, next);
         m->cost = k_now() - now;
+        atomic_fetch_add(&exchanges, 1), atomic_fetch_add(&exchange_ns, m->cost);
+        if (m->cost > atomic_load(&exchange_most)) atomic_store(&exchange_most, m->cost);
         return k_now() + REST;
     }
     bring_in(m, next);
@@ -146,4 +150,26 @@ void k_share_leave(k_process *p) {
     atomic_store(&p->leaving, false);
     pthread_mutex_unlock(&groups_m);
     k_share_poke();
+}
+
+/* For the report: the copies of one program that take turns (appspawn's apps that have no program of their own), which one is in, how
+ * many want to go on, and how long an exchange takes. Build 25 on the iPhone: some 35 apps of appspawn's in one such group, each new one
+ * standing still with 3 threads from its start on, the startup guide's MainAbility and SceneBoard's EngineServiceAbility past their time
+ * limits, and iOS counting 90 s of processor time in 161 s while HarmonyOS' programs used 10-37% of one core. */
+void harbor_share_state(char *text, size_t room) {
+    size_t n = 0; int groups_n = 0;
+    text[0] = 0;
+    pthread_mutex_lock(&groups_m);
+    for (k_memory *m = groups; m && n + 200 < room; m = m->next_shared) {
+        int out = 0, wanting = 0;
+        for (k_saved *s = m->out; s; s = s->next) { out++; if (wants(s->owner)) wanting++; }
+        groups_n++;
+        n += (size_t)snprintf(text + n, room - n, "%s%d copies take turns (%d out, %d of them waiting to go on), in: %s[%d], an exchange took %.0f ms lately",
+                              groups_n > 1 ? "; " : "", m->sharers, out, wanting, m->live ? m->live->comm : "none", m->live ? m->live->pid : 0, (double)m->cost / 1e6);
+    }
+    pthread_mutex_unlock(&groups_m);
+    uint64_t x = atomic_load(&exchanges);
+    if (n + 200 < room)
+        snprintf(text + n, room - n, "%s%llu exchanges in all, %.0f ms each on average, %.0f ms at most, %llu not made (the one that was in did not stand still)",
+                 groups_n ? "; " : "no copies take turns; ", (unsigned long long)x, x ? (double)atomic_load(&exchange_ns) / 1e6 / (double)x : 0.0, (double)atomic_load(&exchange_most) / 1e6, (unsigned long long)atomic_load(&refusals));
 }

@@ -306,6 +306,7 @@ struct k_process {
      * ~85 ms after each fork, thousands of times, and said nothing): fresh = copied by fork and running no program of its own (an app from
      * appspawn); while fresh and young, its last calls; where it called exit */
     bool fresh;
+    bool cold_app;                          /* appspawn -mode app_cold: an app of appspawn's with a program of its own (pipe.c, build 26) */
     struct k_call_note { uint32_t nr; int tid; uint32_t ms; int64_t r; uint64_t a[3]; char path[48]; } notes[48]; _Atomic int note_n;
     struct k_write_note { int fd, n; uint32_t ms; int64_t r; char kind[12]; unsigned char b[16]; } writes[4]; _Atomic int write_n;     /* its last writes to anything but the log */
     /* vfs.c: folders of an app's data (/data/app/elN/USER/KIND/BUNDLE) that Harbor made when appspawn bound one that was not there
@@ -318,6 +319,7 @@ extern k_lock k_tasks;
 extern k_process *k_processes;
 extern k_queue k_task_changed;
 #define PROC (k_self()->proc)
+void k_spawn_cold_ended(const char *comm, int pid, uint64_t lived, int status);     /* pipe.c: an app appspawn started on its own ended */
 k_thread *k_thread_new(k_process *p);
 k_process *k_process_find(int pid);         /* with k_tasks held */
 int64_t k_clone(k_thread *t);

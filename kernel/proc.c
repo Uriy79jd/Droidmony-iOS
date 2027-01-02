@@ -722,6 +722,7 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
     if (old) k_memory_put(old);
     release(p);
     p->replaced = true, p->fresh = false;
+    p->cold_app = p->cmdline && p->cmdline_len > 8 && memmem(p->cmdline, p->cmdline_len, "app_cold", 9);     /* its lines go with the apps' (harbor_app_log) */
     if (k_verbose) k_say("%s[%d] runs %s", p->comm, p->pid, first);
     return 0;
 }
@@ -942,6 +943,7 @@ static void process_gone(k_process *p) {
     k_share_leave(p);
     if (m) k_memory_put(m);
     if (k_verbose) k_say("%s[%d] ended, status %#x", p->comm, p->pid, p->status);
+    if (p->cmdline && p->cmdline_len > 8 && memmem(p->cmdline, p->cmdline_len, "app_cold", 9)) k_spawn_cold_ended(p->comm, p->pid, k_now() - p->started, p->status);
     if (k_setup_path(p->comm)) k_say("setup path: %.16s[%d] ended after %.1f s, %s %d", p->comm, p->pid, (double)(k_now() - p->started) / 1e9, p->status & 127 ? "signal" : "status", p->status & 127 ? p->status & 127 : p->status >> 8 & 255);
     if (p->fresh) short_life(p);
     lock(&k_tasks);
