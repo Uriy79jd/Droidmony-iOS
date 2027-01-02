@@ -33,5 +33,10 @@ has all "APPSPAWN got com.huawei.hmos.hisearch,"; not all "result 0xd000008"
 rm -rf "$t/root"; mkdir -p "$t/root"; echo done > "$t/root/.setup-done"
 one later keep
 has later "APPSPAWN got com.huawei.hmos.hisearch,"; not later "result 0xd000008"; has later "the setup was done in an earlier run"
+# the setup skipped in the app's menu (build 33): the guide gets an error and never reaches appspawn, the others go on as before
+rm -rf "$t/root"; mkdir -p "$t/root"; echo skipped > "$t/root/.setup-skipped"
+one skipped keep
+not skipped "APPSPAWN got com.huawei.hmos.hwstartupguide"; has skipped "ASK com.huawei.hmos.hwstartupguide: 292 bytes, result 0xd000008, its own number, its own name"
+has skipped "APPSPAWN got com.ohos.sceneboard, cold"; has skipped "APPSPAWN got com.ohos.settingsdata, cold"; has skipped "the setup was skipped in the menu"; not skipped "GUIDE runs"
 [ $fails = 0 ] && echo "SPAWNHOLD TEST OK"
 echo "fails: $fails"; exit $fails

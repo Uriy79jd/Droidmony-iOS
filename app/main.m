@@ -8,6 +8,7 @@
 #import "start.h"
 #import "install.h"
 #import "early.h"
+#include "setup.h"
 #import <objc/runtime.h>
 #import <objc/objc-exception.h>
 #include "../kernel/harbor.h"
@@ -720,9 +721,23 @@ static NSString *screen_config(NSString *stock, int dpi, NSString *cutPath, NSSt
     [m addAction:[UIAlertAction actionWithTitle:@"Share full report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { if (now->state) note(); share_from(self, self.view, report(now, true)); }]];
     if (before) [m addAction:[UIAlertAction actionWithTitle:@"Copy report of the run before" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self copyBefore]; }]];
     [m addAction:[UIAlertAction actionWithTitle:[@"Screen Size: " stringByAppendingString:mode_name(with_bars())] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self screenSize]; }]];
+    bool skipped = setup_skipped(in_folder(@"root").fileSystemRepresentation);
+    [m addAction:[UIAlertAction actionWithTitle:skipped ? @"Show Setup Again" : @"Skip Setup" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self skipSetup:!skipped]; }]];
     [m addAction:[UIAlertAction actionWithTitle:@"Settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self settings]; }]];
     [m addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     m.popoverPresentationController.sourceView = self.view;
+    [self presentViewController:m animated:YES completion:nil];
+}
+/* The home screen without the setup guide, or the guide again (app/setup.c): only when asked for here, and from the next start on. */
+- (void)skipSetup:(BOOL)on {
+    UIAlertController *m = [UIAlertController alertControllerWithTitle:on ? @"Skip Setup" : @"Show Setup Again"
+        message:on ? @"HarmonyOS is marked as set up, and the setup guide doesn't start. Nothing in the guide is accepted or chosen for you, so some HUAWEI services may not work.\nThis is a first try: the home screen may not come up. You can bring the guide back from this menu.\nTakes effect the next time Harbor starts."
+                   : @"HarmonyOS starts its setup guide again.\nTakes effect the next time Harbor starts." preferredStyle:UIAlertControllerStyleAlert];
+    [m addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [m addAction:[UIAlertAction actionWithTitle:on ? @"Skip Setup" : @"Show Setup Again" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        bool ok = setup_skip(in_folder(@"root").fileSystemRepresentation, on);
+        say([NSString stringWithFormat:@"harbor: the setup guide: %@ from the next start%@", on ? @"skipped" : @"shown again", ok ? @"" : @" (this could not be kept)"]);
+    }]];
     [self presentViewController:m animated:YES completion:nil];
 }
 - (void)screenSize {
@@ -907,6 +922,9 @@ static NSString *screen_config(NSString *stock, int dpi, NSString *cutPath, NSSt
         if (!harbor_bring("/system/etc/param/ohos_const/droidmony.para", para.fileSystemRepresentation)) say(@"harbor: this build's droidmony.para could not be brought in: HarmonyOS keeps the one it was installed with");
         [self bringScreenConfig:system];
         [self bringSetupPages];
+        bool skip = setup_skipped(root.fileSystemRepresentation);
+        const char *settings = setup_settings(root.fileSystemRepresentation, skip);
+        if (skip || *settings) say([NSString stringWithFormat:@"harbor: the setup guide is %@; HarmonyOS' settings: %s", skip ? @"skipped (the three-finger menu)" : @"wanted", *settings ? settings : "as they were"]);
         now->booted_at = CFAbsoluteTimeGetCurrent();
         film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
         /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */

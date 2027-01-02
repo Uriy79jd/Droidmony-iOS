@@ -261,7 +261,15 @@ static bool setup_goes_on(void) {
     if (first) k_say("appspawn: %s: no app waits any longer (%llu starts were put off)", open, (unsigned long long)atomic_load(&spawn_held));
     return !open;
 }
+/* The user has skipped the setup in the app's menu (build 33, app/setup.c): the guide is not started, in no run until it is wanted again. */
+static _Atomic uint64_t guide_refused;
+static bool guide_skipped(const char *name) {
+    static int skip = -1;
+    if (skip < 0) { char f[1100]; snprintf(f, sizeof f, "%s/.setup-skipped", k_root); FILE *o = fopen(f, "r"); skip = o != NULL; if (o) fclose(o); }
+    return skip && strstr(name, "startupguide");
+}
 static bool spawn_waits(const char *name) {
+    if (guide_skipped(name)) return atomic_load(&spawn_answer_n) != 0;
     static int off = -1; if (off < 0) off = getenv("HARBOR_START_ALL") != NULL;
     if (off || spawn_open || first_of(name) >= 0) return false;
     bool on = setup_goes_on();              /* asked at every start, so that it sees the guide come and go */
@@ -309,8 +317,13 @@ static bool spawn_taken(sock *s, const struct iovec *v, uint64_t nv, size_t tota
     name[k] = 0;
     if (!spawn_waits(name)) return false;
     memcpy(s->swallow_head, d, SPAWN_HEADER);
+    if (guide_skipped(name)) {
+        if (atomic_fetch_add(&guide_refused, 1) < 10) k_say("appspawn: %s is not started: the setup was skipped in the menu", name);
+        goto out;
+    }
     last_add(&last_held, name);
     if (atomic_fetch_add(&spawn_held, 1) < 30) k_say("appspawn: %s waits until the setup guide is done: its start is answered with an error", name);
+out:
     s->swallow = len - total;
     if (!s->swallow) spawn_refuse(s);
     return true;
@@ -357,6 +370,7 @@ void harbor_spawn_state(char *text, size_t room) {
     if (n < room) n += last_say(&last_copies, text + n, room - n);
     if (n < room) n += (size_t)snprintf(text + n, room - n, "; put off until the setup guide is done: %llu", (unsigned long long)atomic_load(&spawn_held));
     if (n < room) n += last_say(&last_held, text + n, room - n);
+    if (n < room && atomic_load(&guide_refused)) n += (size_t)snprintf(text + n, room - n, "; the setup guide not started, since the setup was skipped: %llu times", (unsigned long long)atomic_load(&guide_refused));
     if (n < room && spawn_open) n += (size_t)snprintf(text + n, room - n, "; nothing waits any more: %s", spawn_open);
     unlock(&spawn_l);
 }
