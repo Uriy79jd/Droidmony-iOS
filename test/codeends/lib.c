@@ -5,6 +5,10 @@
 #define CAT_(a, b) a##b
 #define CAT(a, b) CAT_(a, b)
 __asm__(".section .text\n.balign 16384\n.fill 32768, 4, 0xd503201f\n");       /* 128 KB nobody runs */
+#ifdef MORE                                                                   /* test/libraries-test.sh: libraries of other lengths */
+static const unsigned char more[MORE * 524288] = { N + 1 };
+const unsigned char *CAT(more, N)(void) { return more; }
+#endif
 static const unsigned char much[98304] = { N + 1 };
 static int counter = N;
 static char room[327680];

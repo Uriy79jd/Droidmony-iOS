@@ -1,5 +1,7 @@
 /* Pipes and local sockets. Both are a queue of messages in our memory: a write puts one in, a read takes it out, and nothing of it goes
  * through iOS. Open files and the sender's identity travel with a message. */
+#include <errno.h>
+#include <sys/stat.h>
 #include "kernel.h"
 #include <stdio.h>
 #include <time.h>
@@ -153,7 +155,11 @@ static _Atomic int spawn_warm_again, spawn_early_row; static _Atomic uint64_t sp
  * SceneBoard asks for, pasteboard, sa_main), and settingsdata, the settings every app reads, ended at its start 74 times (ArkTS: "mmap
  * failed with error code: Out of memory" for its 512 MB heap). So only the apps the way to the setup screen and its answers need start on
  * their own, and any other only while few do and Harbor's own place has room. HARBOR_COLD_APPS=all (Linux tests): every app, as build 26. */
-static const char *const cold_first[] = { "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.ohos.sceneboard", "com.huawei.hmos.inputmethod", "com.ohos.launcher" };
+static const char *const cold_first[] = { "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.ohos.sceneboard", "com.huawei.hmos.inputmethod", "com.ohos.launcher",
+    /* the terms of use in the setup guide are a page of this app's (its process :sys/commonUI), shown inside the guide's own. Build 29 on the
+     * iPhone: as a copy of appspawn it was asked for at each tap on the terms, found no place for its 256 MB heap 5 s later and ended with
+     * SIGABRT, five times; the guide's page stayed black and went back (build 31) */
+    "com.huawei.hmos.security.privacycenter" };
 #define COLD_OTHERS 4                       /* other apps on their own at once */
 #define COLD_ROOM (8ull << 30)              /* and only while the arena has this much free */
 static _Atomic int first_early[LEN(cold_first)];       /* of each of those: how many of its last starts on its own ended early, in a row */
@@ -209,7 +215,11 @@ static bool spawn_cold_ok(const char *name) {
  * The guide is done when it ran and is gone for 10 s while the foundation that started it still runs; that is written down (ROOT/.setup-done)
  * and nothing waits in later runs. Where no guide comes within 120 s of the first app, nothing waits either.
  * HARBOR_START_ALL=1: nothing ever waits. */
-static const char *const later[] = { "hiai", "aidataservice", "adsservice", "intelligent", "fusionsearch", "pafservice", "hisearch", "aidispatch", "floatingnavigation", "calendardata" };
+static const char *const later[] = { "hiai", "aidataservice", "adsservice", "intelligent", "fusionsearch", "pafservice", "hisearch", "aidispatch", "floatingnavigation", "calendardata",
+    /* build 31: these too ran into their time limits or ended with SIGABRT in build 29's run while the guide went on to its terms without them */
+    "spamshield", "hmos.hsdr", "hmos.fut", "superdevice", "findservice", "collaborationanimation", "hmos.restores", "hmos.clock", "callsetting", "tonelibrary", "pushservice",
+    /* and every app's static subscriber: build 30 started 10 of them as copies of appspawn, and one of those kept all others out (share.c) */
+    "staticsubscriber" };
 #define SPAWN_FAILS 0x0D000008
 static uint8_t spawn_answer[1024]; static _Atomic uint32_t spawn_answer_n;      /* appspawn's own answer to a request that went well */
 static _Atomic uint64_t spawn_held; static const char *spawn_open;              /* why nothing waits any more */
@@ -305,6 +315,17 @@ static bool spawn_taken(sock *s, const struct iovec *v, uint64_t nv, size_t tota
     if (!s->swallow) spawn_refuse(s);
     return true;
 }
+/* appspawn hands the request to an app started on its own in a file named after the app's process (appspawn_service.c GetMapMem:
+ * /data/service/el1/startup/appspawn/NAME_ID). A process name with a '/' in it, as com.huawei.hmos.security.privacycenter:sys/commonUI, needs
+ * a folder there that nobody makes: the cold start fails ("Failed to open errno 2") and the app is a copy again. Made here (build 31). */
+static void spawn_folder(const char *name) {
+    const char *last = strrchr(name, '/');
+    if (!last || strstr(name, "..") || *name == '/') return;
+    char f[1400]; int n = snprintf(f, sizeof f, "%s/data/service/el1/startup/appspawn/", k_root); if (n < 0 || n + (int)strlen(name) >= (int)sizeof f) return;
+    memcpy(f + n, name, (size_t)(last - name)), f[n + (last - name)] = 0;
+    for (char *s = f + n; (s = strchr(s, '/')); s++) { *s = 0; mkdir(f, 0700); *s = '/'; }
+    if (mkdir(f, 0700) && errno != EEXIST) k_say("appspawn: no folder for %s's request (%d): it will start as a copy", name, errno);
+}
 static void spawn_on_its_own(uint8_t *d, size_t n) {
     static int warm = -1; if (warm < 0) warm = getenv("HARBOR_WARM_APPS") != NULL;
     uint32_t magic, type, len; uint16_t tlv_len, tlv_type; uint32_t count, flags;
@@ -317,6 +338,9 @@ static void spawn_on_its_own(uint8_t *d, size_t n) {
     char name[64]; size_t k = 0; for (; k < sizeof name - 1 && d[20 + k] >= 32 && d[20 + k] < 127; k++) name[k] = (char)d[20 + k];
     name[k] = 0;
     if (!spawn_cold_ok(name)) { atomic_fetch_add(&spawn_kept_copy, 1); last_add(&last_copies, name); if (k_setup_path(name)) k_say("setup path: %s is to start as a copy of appspawn (it ended early three times on its own)", name); return; }
+    char whole[256]; size_t w = 0; for (; w < sizeof whole - 1 && d[20 + w] >= 32 && d[20 + w] < 127; w++) whole[w] = (char)d[20 + w];
+    whole[w] = 0;
+    spawn_folder(whole);
     flags |= 1u;                            /* APP_FLAGS_COLD_BOOT */
     memcpy(d + SPAWN_HEADER + 8, &flags, 4);
     atomic_fetch_add(&spawn_cold, 1);

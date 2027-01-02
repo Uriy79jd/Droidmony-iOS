@@ -31,9 +31,11 @@ const bool k_port_new_code_always = TARGET_OS_OSX;       /* a Mac lets a program
 bool k_port_new_code = TARGET_OS_OSX;
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 bool k_port_init(void) {
-    /* an iPhone lets a debugged app make pages executable (JIT: StikDebug, SideStore); CS_OPS_STATUS, CS_DEBUGGED */
+    /* An iPhone lets a debugged app make pages executable (JIT: StikDebug, SideStore; CS_OPS_STATUS, CS_DEBUGGED), but on an iPhone 15 Pro, 16
+     * and later (iOS 26 and later) only pages that the debugger's own script has prepared one by one; a program that ran into any other would
+     * end the whole app. So from build 31 the rules are the same with JIT as without: only the signed packs' code runs. HARBOR_JIT=1: as before. */
     uint32_t cs = 0;
-    if (!k_port_new_code && !csops(getpid(), 0, &cs, sizeof cs) && (cs & 0x10000000)) k_port_new_code = true;
+    if (!k_port_new_code && getenv("HARBOR_JIT") && !csops(getpid(), 0, &cs, sizeof cs) && (cs & 0x10000000)) k_port_new_code = true;
     if (getenv("HARBOR_NO_JIT")) k_port_new_code = false;
     /* Converted code reads four slots of a thread's keys directly (pthread keys 507 to 510, in the thread's TSD that tpidrro_el0 points at).
      * They belong to the process, not to the program: under LiveContainer, where this program is a dylib in LiveContainer's process, they

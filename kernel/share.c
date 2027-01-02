@@ -10,6 +10,11 @@
 
 #define QUANTUM 50000000ull                 /* of one that does not sleep */
 #define REST 500000ull                      /* asleep for so long: others may go first */
+/* The memory of the one that is in cannot be put aside (no room): tried again after TRY_AGAIN, and after STUCK it ends, unless nothing is left
+ * without it (k_vital). Build 30 on the iPhone: one static subscriber stayed in for six minutes that way (397,718 tries), appspawn, whose copy
+ * it was, never came out of its fork, foundation waited for appspawn's answer, and no app was started or told to go on any more. */
+#define TRY_AGAIN 50000000ull
+#define STUCK 5000000000ull
 
 static pthread_mutex_t groups_m = PTHREAD_MUTEX_INITIALIZER;       /* before every other lock */
 static k_memory *groups;                    /* memories with more than one user */
@@ -17,6 +22,7 @@ static k_thread *keeper;                    /* the thread that does this; also w
 static pthread_mutex_t poke_m = PTHREAD_MUTEX_INITIALIZER;         /* after every other lock */
 static pthread_cond_t poke_c = PTHREAD_COND_INITIALIZER;
 static bool poked;
+static _Atomic uint64_t stuck_ended; static bool no_room;   /* no_room: why take_out said no (the keeper's thread alone) */
 static _Atomic uint64_t exchanges, exchange_ns, exchange_most, refusals;     /* for the report (harbor_share_state) */
 
 void k_share_poke(void) {
@@ -43,6 +49,7 @@ static bool sleeps(k_process *p) {
 }
 
 static bool take_out(k_memory *m, k_process *p) {
+    no_room = false;
     k_thread *none = NULL;
     if (!atomic_compare_exchange_strong(&p->freezer, &none, keeper)) return false;
     lock(&k_tasks);
@@ -54,7 +61,7 @@ static bool take_out(k_memory *m, k_process *p) {
         struct timespec s = { 0, 20000 }; nanosleep(&s, NULL);
     }
     p->away = k_save_memory(m, p);
-    if (!p->away) { k_thaw(p); return false; }          /* nothing could be put aside: it stays in */
+    if (!p->away) { k_thaw(p); no_room = true; return false; }          /* nothing could be put aside: it stays in */
     atomic_fetch_add(&p->swaps_out, 1);
     m->live = NULL;
     return true;
@@ -68,6 +75,12 @@ static void bring_in(k_memory *m, k_process *p) {
     k_thaw(p);
 }
 
+static uint64_t test_stuck(void) {
+#ifdef __linux__
+    const char *e = getenv("HARBOR_TEST_STUCK_MS"); if (e) return (uint64_t)atoll(e) * 1000000;
+#endif
+    return STUCK;
+}
 /* When to look at this memory again; 0: when something happens. */
 static uint64_t look(k_memory *m) {
     k_process *p = m->live, *next = NULL;
@@ -78,7 +91,18 @@ static uint64_t look(k_memory *m) {
         if (!sleeps(p)) m->rests = 0; else if (!m->rests) m->rests = now;
         /* An exchange that takes long must be worth it: most of the time has to be left for the programs. */
         if (p->pins || !((m->rests && now - m->rests >= MAX(REST, m->cost / 4)) || now - p->since >= MAX(QUANTUM, m->cost * 8))) return now + REST;
-        if (!take_out(m, p)) { atomic_fetch_add(&refusals, 1); return k_now() + REST; }
+        if (!take_out(m, p)) {
+            atomic_fetch_add(&refusals, 1);
+            if (!no_room) { m->stuck = 0; return k_now() + REST; }
+            if (!m->stuck) m->stuck = now;
+            else if (now - m->stuck > test_stuck() && !p->vital && !atomic_load(&p->dying)) {
+                k_say("%s[%d] ends: its memory could not be put aside for %.1f s, and %s[%d] and others wait for their turn", p->comm, p->pid, (double)(now - m->stuck) / 1e9, next->comm, next->pid);
+                atomic_fetch_add(&stuck_ended, 1), m->stuck = 0;
+                lock(&k_tasks); k_signal_process(p, 9, (const int64_t[4]){ 0x80, 0, 0, 0 }); unlock(&k_tasks);
+            }
+            return k_now() + TRY_AGAIN;
+        }
+        m->stuck = 0;
         bring_in(m, next);
         m->cost = k_now() - now;
         atomic_fetch_add(&exchanges, 1), atomic_fetch_add(&exchange_ns, m->cost);
@@ -170,6 +194,6 @@ void harbor_share_state(char *text, size_t room) {
     pthread_mutex_unlock(&groups_m);
     uint64_t x = atomic_load(&exchanges);
     if (n + 200 < room)
-        snprintf(text + n, room - n, "%s%llu exchanges in all, %.0f ms each on average, %.0f ms at most, %llu not made (the one that was in did not stand still)",
-                 groups_n ? "; " : "no copies take turns; ", (unsigned long long)x, x ? (double)atomic_load(&exchange_ns) / 1e6 / (double)x : 0.0, (double)atomic_load(&exchange_most) / 1e6, (unsigned long long)atomic_load(&refusals));
+        snprintf(text + n, room - n, "%s%llu exchanges in all, %.0f ms each on average, %.0f ms at most, %llu not made (the one that was in did not stand still, or there was no room for its memory), %llu ended that were in the others' way",
+                 groups_n ? "; " : "no copies take turns; ", (unsigned long long)x, x ? (double)atomic_load(&exchange_ns) / 1e6 / (double)x : 0.0, (double)atomic_load(&exchange_most) / 1e6, (unsigned long long)atomic_load(&refusals), (unsigned long long)atomic_load(&stuck_ended));
 }

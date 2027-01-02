@@ -296,8 +296,7 @@ static int64_t call(k_thread *t, uint64_t nr) {
     return -L_ENOSYS;
 }
 
-int k_syscall(k_thread *t) {
-    atomic_store_explicit(&t->in_kernel, true, memory_order_relaxed);
+int k_syscall(k_thread *t) {                /* in_kernel is set already (enter.S) */
     uint64_t nr = t->r.x[8];
     t->x0 = t->r.x[0], t->last_call = nr;
     if (nr == 139) { int64_t r = k_sigreturn(t); return k_way_out(t, r < 0, r) ? 1 : (t->full ? (k_port_full(t), 0) : 0); }

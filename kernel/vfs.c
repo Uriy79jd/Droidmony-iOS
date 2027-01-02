@@ -408,6 +408,7 @@ static int64_t host_read(k_file *f, void *to, uint64_t n, int64_t at) {
             return (int64_t)n;
         }
     }
+    if (f->inside && at >= (int64_t)INSIDE) { const k_inside *i = k_inside_at(f, (uint64_t)at); if (i) k_loads_read(i->prog); }
     ssize_t r = at < 0 ? read(f->host, to, n) : pread(f->host, to, n, at);
     return r < 0 ? k_errno(errno) : r;
 }

@@ -57,7 +57,7 @@ same way, loaded and HarmonyOS booted. Why the place matters was not found (same
 own dyld hooks are not path-dependent). So each start (`droidmony_ready_programs`) makes sure every pack has a clone in Frameworks
 (`copyfile(COPYFILE_CLONE)`: APFS shares the blocks, so it costs only the new signature), signed there; a `source` file beside it holds the
 size and mtime of the pack beside the data, and a missing or stale copy is made again. After an app update that takes about a minute, with no
-download. The kernel (`kernel/port_apple.c`) takes `HARBOR_FRAMEWORKS` first. Under JIT the packs beside the data are loaded unsigned.
+download. The kernel (`kernel/port_apple.c`) takes `HARBOR_FRAMEWORKS` first. JIT changes nothing here (since build 31).
 Since build 10 each pack is **one file with two names**: `system/packN.dylib` and a hard link `Frameworks/packN.framework/packN` (same inode).
 Build 9's clones did not share blocks after signing (the signer writes a new file: Ren's free storage fell from 7.0 GB to 2.6 GB) and each
 update signed all packs again. Now: a pack missing from Frameworks (after an update) is linked there, the framework's `Info.plist` and
@@ -80,10 +80,10 @@ the place guest frameworks normally load from. Fallbacks, in order, shown by the
 1. In-process signing fails (no certificate: LiveContainer set up without JIT-less mode, a .p12 SecPKCS12Import cannot read): "Open
    LiveContainer -> Droidmony -> settings -> Force Sign, then start Droidmony again" (LiveContainer signs every Mach-O in the bundle,
    which now includes the packs).
-2. JIT: when the process is being debugged (`csops` says `CS_DEBUGGED`: StikDebug/SideStore "Enable JIT" for LiveContainer), signing is
-   skipped and the unsigned packs are `dlopen`ed (LiveContainer's JIT mode runs unsigned guests the same way). On devices with TXM
-   (iOS 26 on A15 and newer, so the iPhone 16) LiveContainer's own JIT script is needed for that; the in-process signature is tried first
-   anyway, so JIT only matters when there is no certificate.
+2. JIT: when the process is being debugged (`csops` says `CS_DEBUGGED`: StikDebug/SideStore "Enable JIT" for LiveContainer), the packs are
+   signed and loaded just as without it, and the kernel keeps the iPhone's rules (only the packs' code runs; `HARBOR_JIT=1` lifts them).
+   On devices with TXM (iOS 26 on A15 and newer, so the iPhone 16) pages run only where the debugger's own script has prepared them. Only
+   where signing fails (no certificate) are the unsigned packs tried with JIT. The report's head says whether JIT is on.
 
 ## What the IPA carries (~30-60 MB)
 

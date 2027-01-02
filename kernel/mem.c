@@ -172,6 +172,7 @@ static struct {
     char full[400]; uint64_t full_n;                                              /* how things stood when it first had no room */
 } ar;
 static k_lock ar_l = K_LOCK_INIT;
+static _Atomic uint64_t lib_read, lib_only, lib_unclear, lib_kept, lib_kept_bytes, lib_wrong, lib_tails;      /* where a library goes, below */
 static _Atomic uint64_t held_given_back, held_given_back_n, big_anywhere, big_refused;
 /* ---- when 'anywhere' has no room left for programs (build 25) ----
  * Build 24 on the iPhone: from 70 s programs found no place 'anywhere' even for 1 MB ("no place for 0-10 MB": sa_main, foundation, hiview,
@@ -738,7 +739,7 @@ static void gone(const k_region *r, uint64_t a, uint64_t b) {
 }
 /* A place for g's code from off, len long, kept from a program before that had the same part of it: where it starts (0: none). The
  * addresses behind the code that it needs are held already, or free. */
-static uint64_t take_kept(const k_program *g, uint64_t off, uint64_t len) {
+static uint64_t take_kept(const k_program *g, uint64_t off, uint64_t len, uint64_t align) {
     if (shadow()) shadow_take(g, off, len);
     if (!code_stays() || off % PAGE || off >= g->code_size) return 0;
     uint64_t c = MIN(UP(len), UP(g->code_size - off)), at = 0;
@@ -753,7 +754,7 @@ static uint64_t take_kept(const k_program *g, uint64_t off, uint64_t len) {
             some = true;
             /* the same part exactly: a part of a greater one given out would leave the rest of no use to the next that loads the whole
              * program (HUAWEI's loader maps a library's first page, and the page with its section headers, alone first) */
-            if (k->off != off || k->len != c) continue;
+            if (k->off != off || k->len != c || k->at & (align - 1)) continue;
             cover = true;
             uint64_t end = k->at + len, mine = k->at + k->len + k->held;
             if (whole ? end > mine : end <= mine || !claim(mine, end - mine)) continue;
@@ -865,6 +866,10 @@ void harbor_code_places(char *text, size_t room) {
              (unsigned long long)kept_bytes >> 20, n_kept, (unsigned long long)held_bytes >> 20, (unsigned long long)reused_n, (unsigned long long)reused_bytes >> 20,
              (unsigned long long)asked_n, (unsigned long long)none_n, (unsigned long long)short_n, (unsigned long long)taken_n, (unsigned long long)kept_total >> 20);
     if (w > 0 && (size_t)w < room) snprintf(text + w, room - (size_t)w, "; %llu MB of it in Harbor's own place, %llu MB without all of the addresses behind it", (unsigned long long)here >> 20, (unsigned long long)lame >> 20);
+    size_t z = strlen(text);
+    if (z < room) snprintf(text + z, room - z, "; libraries placed by the loader: %llu known by what it read, %llu by length alone, %llu unclear; %llu of them where their code was kept (%llu MB), %llu without all behind them, %llu wrong",
+                           (unsigned long long)atomic_load(&lib_read), (unsigned long long)atomic_load(&lib_only), (unsigned long long)atomic_load(&lib_unclear), (unsigned long long)atomic_load(&lib_kept),
+                           (unsigned long long)atomic_load(&lib_kept_bytes) >> 20, (unsigned long long)atomic_load(&lib_tails), (unsigned long long)atomic_load(&lib_wrong));
     unlock(&kept_l);
 }
 
@@ -970,6 +975,94 @@ static bool may_run(const char *what, const char *name) {
     return false;
 }
 
+/* ---- where a library goes (build 31) ----
+ * HarmonyOS' loader (OpenHarmony third_party_musl, ldso/linux/dynlink.c task_map_library) does not map a library where the kernel puts it: it
+ * asks for addresses without rights first, ALIGN(the library's length, A) + A - 4096 of them, and then maps the library into them with
+ * MAP_FIXED at the first multiple of A. So until build 30 every library lay among the heaps, and the place that its code kept when its
+ * program ended was never given again, since only an ask for the file itself looked for one: build 30 on the iPhone had 8 GB of such code
+ * after 45 s, no room for a fork's 2 MB although 12.8 GB were free (in 36,916 pieces, what lies between libraries at multiples of 256 KB), so
+ * the copy of appspawn that was in could not be put aside, appspawn never came out of its fork, foundation waited for its answer, and the
+ * setup guide, started just before, was never told to go on: a white page for good.
+ * Now Harbor knows which library such an ask is for: right before it the same thread read that library's dynamic section (compute_reloc_
+ * table_range), or the thread has looked at only one library (its header, not yet placed) of that length. Then the ask gets a place where
+ * this library's code was kept, and the code is there when the loader maps it; or, with none kept, one in the code's share. What the loader
+ * gives back at once behind the library (up to A) may be somebody else's by then: that much of its munmap is left out (tail). Where it is
+ * not clear which library it is, it goes to the code's share too. If one ever turns out to be another than thought, none is given any more. */
+enum { LOADS = 1024 };
+struct k_loads { const k_program *head[LOADS]; int n; bool many, read; const k_program *last, *meant; uint64_t base, tail, tail_end; };
+static bool no_libraries(void) {
+#ifdef __linux__
+    static int o = -1; if (o < 0) o = getenv("HARBOR_TEST_NO_LIBRARIES") != NULL;     /* test/libraries-test.sh: as build 30 */
+    if (o) return true;
+#endif
+    return atomic_load(&lib_wrong) > 0;
+}
+static struct k_loads *loads(void) {
+    k_thread *t = k_self();
+    if (!t || no_libraries()) return NULL;
+    if (!t->loads) t->loads = calloc(1, sizeof *t->loads);
+    return t->loads;
+}
+void k_loads_read(const k_program *g) { struct k_loads *l = loads(); if (l) l->last = g, l->read = true; }
+static void loads_head(const k_program *g) {        /* a part of g's file mapped for a look */
+    struct k_loads *l = loads();
+    if (!l) return;
+    l->last = g, l->read = false;
+    for (int i = l->n; i--;) if (l->head[i] == g) return;
+    if (l->n == LOADS) l->many = true, l->n = 0;
+    l->head[l->n++] = g;
+}
+static void loads_placed(const k_program *g, uint64_t base) {      /* g's start mapped at base, a place it had already */
+    struct k_loads *l = k_self() ? k_self()->loads : NULL;
+    if (!l) return;
+    if (l->meant && l->base == base && l->meant != g && !atomic_fetch_add(&lib_wrong, 1))
+        k_say("%s[%d]: the place of kept code of %s was given, but %s comes there: no more such places in this run", PROC->comm, PROC->pid, l->meant->path, g->path);
+    l->meant = NULL;
+    if (l->last == g) l->last = NULL;
+    for (int i = l->n; i--;) if (l->head[i] == g) { l->head[i] = l->head[--l->n]; break; }
+    if (!l->n) l->many = false;
+}
+/* Does the loader ask for asked bytes to place g? At multiples of what: 0: no. */
+static uint64_t loads_align(const k_program *g, uint64_t asked) {
+    uint64_t span = UP(g->span);
+    if (asked <= span) return asked > span - PAGE ? PAGE : 0;
+    for (uint64_t a = PAGE; a <= 4ull << 20; a <<= 1) if (((span + a - 1) & ~(a - 1)) + a - 4096 == asked) return a;
+    return 0;
+}
+/* A place for asked bytes without rights that a loader wants for a library: where it starts (0: it is not one, or there is none); kept: the
+ * library whose code is there already, up to tail the program's. */
+static uint64_t library_place(uint64_t asked, const k_program **kept, uint64_t *tail) {
+    struct k_loads *l = loads();
+    *kept = NULL;
+    if (!l || (!l->n && !l->last) || asked > 1ull << 30) return 0;
+    const k_program *g = NULL; uint64_t a = 0, some = 0; int fits = 0;
+    if (l->last && l->read) { if ((a = loads_align(l->last, asked))) g = l->last, atomic_fetch_add(&lib_read, 1); }
+    if (!g) {
+        for (int i = 0; i < l->n; i++) if ((a = loads_align(l->head[i], asked))) some = a, g = l->head[i], fits++;
+        if (!fits) return 0;
+        a = some;
+        if (fits > 1 || l->many) g = NULL, atomic_fetch_add(&lib_unclear, 1); else atomic_fetch_add(&lib_only, 1);
+    }
+    uint64_t len = UP(asked), at = 0;
+    if (g && code_stays() && (at = take_kept(g, 0, UP(g->span), a))) {
+        uint64_t end = at + UP(g->span);
+        atomic_fetch_add(&lib_kept, 1), atomic_fetch_add(&lib_kept_bytes, UP(g->code_size));
+        if (end < at + len && !claim(end, at + len - end)) l->tail = end, l->tail_end = at + len, atomic_fetch_add(&lib_tails, 1);
+        else end = at + len;
+        *kept = l->meant = g, l->base = at, *tail = end;
+        return at;
+    }
+    return ar.first ? arena_take(len, a, R_CODE) : 0;
+}
+/* The loader gives back what it does not need of such a place: [at, at + len) without what was never given. */
+static uint64_t library_tail(uint64_t at, uint64_t len) {
+    struct k_loads *l = k_self() ? k_self()->loads : NULL;
+    if (!l || !l->tail_end || at + len != l->tail_end || at < l->base) return len;
+    uint64_t n = at < l->tail ? l->tail - at : 0;
+    l->tail = l->tail_end = 0;
+    return n;
+}
+
 /* ---- calls ---- */
 #define CHECKS (2ull << 30)
 enum { L_MAP_SHARED = 1, L_MAP_PRIVATE = 2, L_MAP_FIXED = 0x10, L_MAP_ANON = 0x20, L_MAP_FIXED_NOREPLACE = 0x100000 };
@@ -1050,6 +1143,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         return (int64_t)at;
     }
     if (fixed && k_host_zone_has(base, len)) { zone_refused(base, len); return flags & L_MAP_FIXED_NOREPLACE ? -L_EEXIST : -L_ENOMEM; }
+    const k_program *library = NULL; uint64_t library_end = 0;      /* addresses a loader wants for a library whose code is kept there already */
     bool kept_place = false;        /* a place of code kept (take_kept): that part of that program is there already, runnable as it was signed */
     if (fixed) {
         if ((flags & L_MAP_FIXED_NOREPLACE) && owned(m, base, len)) return -L_EEXIST;
@@ -1072,9 +1166,10 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         if (!anon && !shared && !(prot & PROT_WRITE) && (f->ops == &k_program_ops || (f->inside && off >= INSIDE))) {
             const k_program *g = f->p; uint64_t o = off;
             if (f->inside) { const k_inside *i = k_inside_at(f, off); g = i ? i->prog : NULL; o = i ? off - INSIDE - i->at : 0; }
-            if (g) base = take_kept(g, o, len), use = R_CODE;
+            if (g) base = take_kept(g, o, len, PAGE), use = R_CODE, loads_head(g);
             kept_place = base != 0;
         }
+        if (anon && !shared && !p && !at) base = library_place(want, &library, &library_end);
         /* at a multiple of its size only from a GB on (the web engine's 8 GB); ArkTS' 256-512 MB take a piece of their own size and cut it
          * themselves (build 27; build 26 put them at multiples of 512 MB, in an arena where the longest free piece was 256-414 MB) */
         bool great = !base && anon && !shared && !(p & 4) && len >= BIG;
@@ -1089,6 +1184,16 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
         }
     }
     if (len >= 1ull << 30) k_say("%s[%d]: %llu MB of addresses at %#llx, asked for at %#llx", PROC->comm, PROC->pid, (unsigned long long)len >> 20, (unsigned long long)base, (unsigned long long)at);
+    if (library) {
+        /* its code is there and may run; listed as the program's from now on, and behind it addresses without rights, as asked for */
+        uint64_t c = UP(library->code_size);
+        k_region code = { .at = base, .len = c, .prot = PROT_READ | 4, .obj = library, .name = strdup(library->path) }, rest = { .at = base + c, .len = library_end - base - c };
+        bool ok = !rest.len || zero(rest.at, rest.len, 0);
+        lock(&m->l); note(m, code); if (rest.len) note(m, rest); unlock(&m->l);
+        if (!ok) { k_munmap(m, base, library_end - base); return -L_ENOMEM; }
+        k_journal("library", base, library_end - base, 0, "%s: its code is kept here", library->path);
+        return (int64_t)base;
+    }
     k_region r = { .at = base, .len = len, .off = off, .prot = (uint32_t)prot, .shared = shared };
     int64_t e = 0;
     if (anon && !shared) {
@@ -1110,6 +1215,7 @@ int64_t k_mmap(uint64_t at, uint64_t len, uint64_t p, uint64_t flags, k_file *f,
             if (!i) { if (!fixed) release_now(base, base + len); return -L_EINVAL; }
             g = i->prog, r.off = off -= INSIDE + i->at;
         }
+        if (fixed && !off) loads_placed(g, base);
         /* Where the code is there already it is not looked at again: each look asks the host about every piece of it, twice (vm_region_recurse_64,
          * same_code in port_apple.c), and with some 19,000 places of code kept that was what appspawn and hilogd did most on the phone (build 17's
          * report: 39% of what each did while something moved). */
@@ -1153,6 +1259,7 @@ int64_t k_munmap(k_memory *m, uint64_t at, uint64_t len) {
     len = UP(len);
     if (!len) return -L_EINVAL;
     if (k_host_zone_has(at, len)) { zone_refused(at, len); return -L_EINVAL; }
+    if (!(len = library_tail(at, len))) return 0;
     k_thread *t = k_self();
     if (t && t->proc->mem == m && on_it(at, len) && !t->late_unmap[1]) { t->late_unmap[0] = at, t->late_unmap[1] = len; return 0; }
     lock(&m->l);
@@ -1256,7 +1363,7 @@ int64_t k_mremap(uint64_t at, uint64_t old, uint64_t len, uint64_t flags, uint64
 }
 
 int64_t k_load(k_memory *m, const k_program *g) {
-    uint64_t at = take_kept(g, 0, g->span);
+    uint64_t at = take_kept(g, 0, g->span, PAGE);
     bool kept_place = at != 0;
     if (!at) at = place_for(UP(g->span), 0, R_CODE);
     if (!at) return -L_ENOMEM;
@@ -1409,6 +1516,7 @@ static int64_t program_read(k_file *f, void *to, uint64_t n, int64_t at) {
     if (from < g->code_size) { done = MIN(n, g->code_size - from); k_port_read_code(g->pack, g->code_at + from, to, done); }
     if (done < n && !read_at(k_data_file, (uint64_t)to + done, n - done, g->data_at + from + done - g->code_size)) return -L_EFAULT;
     if (at < 0) f->pos += (int64_t)n;
+    k_loads_read(g);
     return (int64_t)n;
 }
 static void program_stat(k_file *f, struct l_stat *s) { const k_program *g = f->p; s->mode = 0100755, s->size = (int64_t)f->size, s->ino = 0x100000 + ((uint64_t)g & 0xFFFFFFFF) / 16; }

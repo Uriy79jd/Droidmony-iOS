@@ -60,8 +60,8 @@ int main(int argc, char **argv) {
     unlink(SOCK);
     if (bind(srv, (struct sockaddr *)&a, sizeof a) || listen(srv, 8)) { printf("BIND FAILED %d\n", errno); return 1; }
     /* build 27: with /system/etc/coldpick, which apps start on their own when Harbor's own place is short (HARBOR_TEST_ARENA_FREE_MB) */
-    static const char *const pick[] = { "com.example.app", "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.huawei.hmos.inputmethod:inputMethod" };
-    int picking = access("/system/etc/coldpick", F_OK) == 0, total = picking ? 4 : 7;
+    static const char *const pick[] = { "com.example.app", "com.huawei.hmos.hwstartupguide", "com.ohos.settingsdata", "com.huawei.hmos.inputmethod:inputMethod", "com.huawei.hmos.security.privacycenter:sys/commonUI" };
+    int picking = access("/system/etc/coldpick", F_OK) == 0, total = picking ? 5 : 7;
     pid_t c = fork();
     if (!c) {                                   /* foundation */
         uint8_t b[1024];

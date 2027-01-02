@@ -112,6 +112,7 @@ struct k_thread {
     _Atomic uint64_t used; uint64_t used_before, clock;      /* processor time until it last slept, all in ns; its host thread's clock when it began to run */
     k_thread *next;                         /* of the same process */
     struct k_waiter *waits;                 /* sleep.c: where it waits now (K_WAIT, poll, epoll, vfork), so none outlives its call */
+    struct k_loads *loads;                  /* mem.c: the libraries its loader looks at, and the one it is about to place */
 };
 k_thread *k_self(void);
 void k_grade(int want);                    /* the calling host thread: 1 before most others, 0, or -1 after them */
@@ -206,7 +207,7 @@ typedef struct { uint64_t at, len, off; uint32_t prot; bool shared; const void *
 typedef struct k_saved { struct k_saved *next; k_process *owner; int n; k_region *r; void **copy; } k_saved;      /* a process's memory while another uses its place */
 struct k_memory {
     _Atomic int refs; k_lock l; k_region *r; int n, cap; uint64_t total; uint64_t args[2], brk;
-    k_saved *out; k_process *live; int sharers; uint64_t rests, cost; k_memory *next_shared;       /* copies made by fork (share.c) */
+    k_saved *out; k_process *live; int sharers; uint64_t rests, cost, stuck; k_memory *next_shared;       /* copies made by fork (share.c) */
 };
 typedef struct k_program {                  /* one converted file (convert/pack.py) */
     char *path; int pack; uint64_t code_at, code_size, data_at, data_size, span, entry; bool raw;
@@ -218,6 +219,7 @@ typedef struct k_inside {                   /* a library inside an app package *
 extern const k_ops k_program_ops, k_shm_ops, k_host_ops;
 k_memory *k_memory_new(void);
 void k_memory_put(k_memory *m);
+void k_loads_read(const k_program *g);      /* the calling thread reads a program's file (mem.c, where libraries go) */
 void k_rooms_keep(void);                    /* sets Harbor's own place for programs aside (mem.c) */
 void k_rooms_grow(void);                    /* and, once the packs are loaded, all the rest of the addresses iOS does not need itself */
 uint64_t k_program_place(uint64_t len, uint64_t hint);   /* a place for a program's mapping: 'anywhere', then Harbor's own (mem.c) */

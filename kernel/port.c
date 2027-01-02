@@ -42,6 +42,7 @@ static void take(k_thread *t, ucontext_t *uc) {
 /* Back to the host from here is into the kernel, as if the program had called. */
 static void divert(k_thread *t, ucontext_t *uc) {
     uint64_t pc = PC(uc);
+    atomic_store(&t->in_kernel, true);      /* from now on, not from k_again_entry's first instructions on: the next kick may come right after this one */
     if (pc < (uint64_t)k_resume || pc >= (uint64_t)k_resume_end) take(t, uc);
     X(uc, 19) = (uint64_t)t;
     SP(uc) = t->host_sp;

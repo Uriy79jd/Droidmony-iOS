@@ -283,12 +283,12 @@ static void note(void) {
     harbor_list(list, sizeof list), harbor_missing(missing, sizeof missing), harbor_uses(uses, sizeof uses), harbor_sampled(sampled, sizeof sampled), harbor_refused(refused, sizeof refused);
     harbor_short_lives(shorts, sizeof shorts), harbor_app_log(apps, sizeof apps);
     uint64_t m[4]; harbor_memory(m);
-    static char places[11000], storage[700], guide[52000], waits[9000]; harbor_code_places(places, 900), harbor_storage(storage, sizeof storage);
+    static char places[11000], storage[700], guide[52000], waits[9000]; harbor_code_places(places, 1700), harbor_storage(storage, sizeof storage);
     harbor_guide(guide, sizeof guide), harbor_waits(waits, sizeof waits);       /* build 30 */
     { size_t k = strlen(places); places[k++] = ';', places[k++] = ' '; harbor_great_places(places + k, 4000); }
     /* build 26: appspawn's apps (cold start or copies taking turns) and touches, each on a line of its own */
     { size_t k = strlen(places); places[k++] = '\n'; harbor_spawn_state(places + k, 2000);
-      k = strlen(places); places[k++] = '\n'; harbor_share_state(places + k, 500);
+      k = strlen(places); places[k++] = '\n'; harbor_share_state(places + k, 900);
       k = strlen(places); places[k++] = '\n'; harbor_touch_state(places + k, 900);
       k = strlen(places); places[k++] = '\n'; harbor_gone_peers(places + k, sizeof places - k - 1); }     /* build 27 */
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
@@ -361,7 +361,8 @@ static NSString *report(const record *r, bool all) {
     const char *const *states = run_states;
     NSArray *lines = [t componentsSeparatedByString:@"\n"];
     NSString *kept = [[NSString alloc] initWithBytes:r->kept length:MIN(r->kept_n, (uint32_t)KEPT) encoding:NSISOLatin1StringEncoding] ?: @"";
-    NSMutableString *s = [NSMutableString stringWithFormat:@"Harbor for iPhone report (Droidmony: HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@\nHarmonyOS on this phone: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), screen_line(), droidmony_install_status(), r == now ? @"This run" : @"The run before",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"Harbor for iPhone report (Droidmony: HarmonyOS 7, Pura 70 Pro+ firmware)\n%@\n%@\nHarmonyOS on this phone: %@\nJIT: %@\n%@: %s\n\n%@\n%@\n%@\n", device(), screen_line(), droidmony_install_status(),
+                          droidmony_jit() ? @"on now (the app is debugged); the signed programs run just as without it" : @"off now", r == now ? @"This run" : @"The run before",
                           r->state >= 0 && r->state < 4 ? states[r->state] : "?", boot_progress([lines arrayByAddingObjectsFromArray:[kept componentsSeparatedByString:@"\n"]]), gpu_status(kept), notes_of(r)];
     [s appendFormat:@"\nThis run's first steps\n%s", early_stages()];
     if (*early_before()) [s appendFormat:@"\nHow the run before began and ended\n%s", early_before()];
@@ -766,6 +767,15 @@ static NSString *screen_config(NSString *stock, int dpi, NSString *cutPath, NSSt
 - (void)shareBefore:(UIView *)b { share_from(self, b, report(before ?: now, true)); }
 - (void)startAgain { [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"endedUnexpectedly"]; [crash removeFromSuperview]; crash = nil; [self start]; }
 
+/* The setup guide without the pages of HUAWEI's activation lock and recovery key (build 31), as Droidmony does on Android, where the guide has been
+ * gone through to the home screen (upstream/droidmony Main.java, docs/how-it-works.md): these pages ask HUAWEI's own trusted apps, which neither
+ * has. The guide's own list of changes to its pages, text of ours; brought anew at each start, nothing of the installed system is changed. */
+- (void)bringSetupPages {
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject, *file = [dir stringByAppendingPathComponent:@"oobe_page.json"];
+    NSString *text = @"[{\"key\":\"activation_lock\",\"action\":\"delete\"},{\"key\":\"activation_lock_fail\",\"action\":\"delete\"},{\"key\":\"recover_key\",\"action\":\"delete\"},{\"key\":\"recovery_key_cloud\",\"action\":\"delete\"}]\n";
+    bool ok = [text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil] && harbor_bring("/sys_prod/etc/oobe/oobe_page.json", file.fileSystemRepresentation);
+    say(ok ? @"harbor: setup guide: the pages of the activation lock and the recovery key are left out" : @"harbor: setup guide: its list of pages could not be brought in");
+}
 /* DMS' description of the screen (build 25): the stock display_manager_config.xml with this screen's density and cut-out, brought in the place
  * of each copy there is (DMS reads the one of the highest layer: /system in this firmware, boots 16E/F "filePath: /system/etc/window/...") */
 - (void)bringScreenConfig:(NSString *)system {
@@ -896,6 +906,7 @@ static NSString *screen_config(NSString *stock, int dpi, NSString *cutPath, NSSt
         NSString *para = [droidmony_bundle_path() stringByAppendingPathComponent:@"install/droidmony.para"];
         if (!harbor_bring("/system/etc/param/ohos_const/droidmony.para", para.fileSystemRepresentation)) say(@"harbor: this build's droidmony.para could not be brought in: HarmonyOS keeps the one it was installed with");
         [self bringScreenConfig:system];
+        [self bringSetupPages];
         now->booted_at = CFAbsoluteTimeGetCurrent();
         film_ready(say), radio_ready(say), sound_ready(say), movie_ready(say), air_ready();
         /* the iPhone's battery for HarmonyOS' battery service: now, and whenever iOS says it changed */
@@ -908,6 +919,8 @@ static NSString *screen_config(NSString *stock, int dpi, NSString *cutPath, NSSt
             battery(nil);
             [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceBatteryLevelDidChangeNotification object:nil queue:nil usingBlock:battery];
             [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceBatteryStateDidChangeNotification object:nil queue:nil usingBlock:battery];
+            /* and looked at every 5 s, should LiveContainer or iOS leave one out (harbor_battery tells HarmonyOS only what is new) */
+            [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *x) { battery(nil); }];
         });
         const char *echo[] = { "/system/bin/toybox", "uname", "-a", NULL };
         int p = harbor_start(echo[0], echo, why, sizeof why);

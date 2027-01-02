@@ -66,7 +66,7 @@ void k_code_lost(k_process *p, const char *name, uint64_t at) {
 static char app_first[120][240], app_last[120][240]; static int app_first_n, app_last_n; static k_lock app_l = K_LOCK_INIT;
 /* The setup guide's own lines apart from the other apps' (build 30): its first 70, and of its warnings and errors the last 90. */
 static char guide_first[70][300], guide_bad[90][300]; static int guide_first_n, guide_bad_n, guide_lines;
-static bool is_guide(const k_process *p) { return strstr(p->comm, "startupg") != NULL; }
+static bool is_guide(const k_process *p) { return strstr(p->comm, "startupg") || strstr(p->comm, "commonUI"); }      /* (and privacycenter's part that shows the terms in it, build 31) */
 void k_app_said(const k_process *from, const char *line) {
     if (is_guide(from)) {
         char at[24]; snprintf(at, sizeof at, "[%.3f] ", (double)k_now() / 1e9);
@@ -438,7 +438,9 @@ void harbor_sampled(char *text, size_t room) { *text = 0; }
 void harbor_battery(int percent, bool charging, bool plugged) {
     static int was = -1; int key = percent * 4 + charging * 2 + plugged;
     if (key == was || percent < 0 || percent > 100) return;
-    was = key;
+    static bool was_plugged, was_charging; static int said;
+    if (was < 0 || plugged != was_plugged || charging != was_charging || said++ < 4) k_say("battery: the iPhone is at %d%%, %s%s; HarmonyOS' battery service is told", percent, plugged ? "plugged in" : "not plugged in", charging ? ", charging" : "");
+    was_plugged = plugged, was_charging = charging, was = key;
     char b[512], p[16]; const char *st = charging ? "Charging" : plugged ? "Full" : "Discharging";
     snprintf(p, sizeof p, "%d\n", percent); k_proc_set("/sys/class/power_supply/battery/capacity", p);
     snprintf(b, sizeof b, "%s\n", st); k_proc_set("/sys/class/power_supply/battery/status", b);

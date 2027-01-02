@@ -206,6 +206,7 @@ static void turn(k_host *h, k_thread *t) {
     h->ended = false;
     stack_free(t->stack);
     pthread_mutex_destroy(&t->m), pthread_cond_destroy(&t->c);
+    free(t->loads);
     free(t);
 }
 static void *host_main(void *arg) {

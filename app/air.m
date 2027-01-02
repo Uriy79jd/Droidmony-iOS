@@ -1,6 +1,8 @@
 /* Wi-Fi and the SIM for HarmonyOS (Droidmony's drivers/wifi and drivers/sim read what is written here, kernel: harbor_network). iOS tells an app
  * whether it is on Wi-Fi or a cellular network and which kind of network that is, but not the Wi-Fi's name (that needs an entitlement a sideloaded
- * app does not have) nor the card's numbers; HarmonyOS sees a network named "iPhone Wi-Fi", which is enough for it to go online through iOS. */
+ * app does not have) nor the card's numbers; HarmonyOS sees a network named "iPhone Wi-Fi", which is enough for it to go online through iOS.
+ * security: Android's numbers (drivers/wifi hal.cc): 0 open. It was 3 until build 30, a company network that asks for a name and a password
+ * nobody has; iOS is in the network already, so there is nothing to type. */
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
@@ -29,7 +31,7 @@ void air_ready(void) {
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
         bool up = nw_path_get_status(path) == nw_path_status_satisfied;
         bool wifi = up && nw_path_uses_interface_type(path, nw_interface_type_wifi), cell = up && nw_path_uses_interface_type(path, nw_interface_type_cellular);
-        harbor_network("wifi", wifi ? "ssid=iPhone Wi-Fi\nbssid=02:00:00:00:00:01\nrssi=-55\nfreq=5180\nspeed=433\nsecurity=3\nstandard=5\n" : "");
+        harbor_network("wifi", wifi ? "ssid=iPhone Wi-Fi\nbssid=02:00:00:00:00:01\nrssi=-55\nfreq=5180\nspeed=433\nsecurity=0\nstandard=5\n" : "");
         cellular(cell);
     });
     nw_path_monitor_start(monitor);

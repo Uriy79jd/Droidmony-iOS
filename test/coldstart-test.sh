@@ -40,8 +40,8 @@ mkdir -p "$t/tree/system/etc"; : > "$t/tree/system/etc/coldpick"
 rm -rf "$t/sys"; DROIDMONY_PARA="$here/firmware/droidmony.para" "$hmos" --linux "$t/tree" "$t/sys" | head -2
 one "$run" pick HARBOR_TEST_ARENA_FREE_MB=1024
 grep -q "com.example.app type 0: flags 0x40, cold boot not set" "$t/out-pick.txt" || { echo "FAIL: an app off the list started on its own though Harbor's own place was short"; fails=$((fails + 1)); }
-grep -q "com.huawei.hmos.hwstartupguide type 0: flags 0x41, cold boot SET" "$t/out-pick.txt" && grep -q "com.ohos.settingsdata type 0: flags 0x41" "$t/out-pick.txt" && grep -q "inputmethod:inputMethod type 0: flags 0x41" "$t/out-pick.txt" \
-    || { echo "FAIL: the startup guide, settingsdata or the input method did not start on its own"; fails=$((fails + 1)); }
-[ "$(grep -c 'COLD START OK' "$t/out-pick.txt")" = 3 ] || { echo "FAIL: not three cold starts in the pick run"; fails=$((fails + 1)); }
+grep -q "com.huawei.hmos.hwstartupguide type 0: flags 0x41, cold boot SET" "$t/out-pick.txt" && grep -q "com.ohos.settingsdata type 0: flags 0x41" "$t/out-pick.txt" && grep -q "inputmethod:inputMethod type 0: flags 0x41" "$t/out-pick.txt" && grep -q "privacycenter:sys/commonUI type 0: flags 0x41" "$t/out-pick.txt" \
+    || { echo "FAIL: the startup guide, settingsdata, the input method or the page of the terms did not start on its own"; fails=$((fails + 1)); }
+[ "$(grep -c 'COLD START OK' "$t/out-pick.txt")" = 4 ] || { echo "FAIL: not four cold starts in the pick run"; fails=$((fails + 1)); }
 [ $fails = 0 ] && echo "COLDSTART TEST OK"
 echo "fails: $fails"; exit $fails

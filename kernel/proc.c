@@ -43,7 +43,7 @@ void k_action_set(k_process *p, int sig, const k_action *in, k_action *old) { lo
 /* May the program be sent to at? Only where it has code: on the iPhone anywhere else ends the whole app, not just this program. */
 /* The programs on the way to the setup screen (SceneBoard, the startup guide): when each began and how it ended, always said (the report keeps
  * Harbor's own lines from the start), so that a phone run shows whether they ran at all and for how long. */
-bool k_setup_path(const char *name) { return strstr(name, "sceneboa") || strstr(name, "startupg") || strstr(name, "oobe"); }
+bool k_setup_path(const char *name) { return strstr(name, "sceneboa") || strstr(name, "startupg") || strstr(name, "commonUI") || strstr(name, "oobe"); }     /* commonUI: privacycenter's, which shows the terms (build 31) */
 /* The programs without which nothing is left to see or touch (build 30): init and what every other one asks (the log, samgr, foundation,
  * appspawn, settingsdata), the screen and touch, and the way to the setup screen. Build 29 on the iPhone: foundation ended at 94 s over 1 MB
  * it did not get, hilogd and the input method at the same moment, and SceneBoard and the startup guide were ended with foundation. They get
@@ -51,7 +51,7 @@ bool k_setup_path(const char *name) { return strstr(name, "sceneboa") || strstr(
  * (its last 15 characters for an app), or all of a program's arguments. */
 bool k_vital(const char *name) {
     static const char *const names[] = { "init", "ueventd", "hilogd", "samgr", "foundation", "appspawn", "render_service", "multimodalinput", "allocator_host", "composer_host", "hdf_devmgr",
-                                         "accesstoken_service", "param_watcher" }, *const parts[] = { "sceneboa", "startupg", "settingsd", "inputmeth", "s.launcher" };
+                                         "accesstoken_service", "param_watcher" }, *const parts[] = { "sceneboa", "startupg", "settingsd", "inputmeth", "s.launcher", "commonUI" };
     for (size_t i = 0; i < LEN(names); i++) if (!strncmp(name, names[i], 15)) return true;
     for (size_t i = 0; i < LEN(parts); i++) if (strstr(name, parts[i])) return true;
     return false;
@@ -729,6 +729,7 @@ int64_t k_execve(const char *path, char *const *argv, char *const *envp) {
 
     k_port_set_tls(t->tls = 0);
     t->clear_tid = 0, t->alt_size = 0, t->late_unmap[1] = 0;
+    free(t->loads), t->loads = NULL;        /* the libraries the program before looked at */
     base_name(first, p->comm);
     memcpy(t->name, p->comm, 16);
     lock(&k_tasks);

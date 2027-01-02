@@ -18,6 +18,7 @@ NSString *droidmony_install_note(void);              /* why droidmony_is_install
 bool droidmony_install(void (^progress)(NSString *title, double share, NSString *detail), NSString **why);
 /* Before harbor_init: the folder the packs load from (signed now if they need it), or nil and why. */
 NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why);
+bool droidmony_jit(void);              // is the app debugged (JIT)?
 NSString *droidmony_install_status(void);            /* how the install stands, for the report and the screen (any thread) */
 void droidmony_set_install_state(NSString *s);
 #ifdef __cplusplus

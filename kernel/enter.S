@@ -59,6 +59,11 @@ NAME(k_entry):
     ldr x17, [x16, #800]
     mov sp, x17
     msr fpcr, xzr
+    /* in_kernel, here and not in k_syscall: a thread kicked before it is set, but no longer between k_entry and k_resume (port.c entering()),
+     * was taken for one that runs the program. The kernel's own registers then became the program's (t->r), and the call was made with them
+     * (test/kicks: builds 20 and 30 end within seconds). */
+    mov w9, #1
+    strb w9, [x16, #808]
     mov x19, x16
     mov x0, x16
     mov x29, #0
@@ -71,7 +76,7 @@ leave:                                      /* x19: the thread; w0: whether it i
 NAME(k_resume):                             /* from here to k_resume_end the program's registers are all still in the thread */
     add x9, x9, #1
     ldarb w9, [x9]
-    cbnz w9, NAME(k_again_entry)
+    cbnz w9, kicked
     mov x16, x19
                                             /* x16 itself becomes the address to go on at, which no program can tell */
     add x9, x16, #288
@@ -115,14 +120,16 @@ NAME(k_resume):                             /* from here to k_resume_end the pro
     ldp x29, x30, [x16, #232]
     ldr x16, [x16, #256]
     br x16
+kicked:                                     /* something wants its attention: into the kernel again, still inside k_resume to k_resume_end until in_kernel says so */
+    mov w9, #1
+    strb w9, [x19, #808]
+    b NAME(k_again_entry)
     .globl NAME(k_resume_end)
 NAME(k_resume_end):
 
 /* Where a signal of the host puts a thread that ran program code: x19 is the thread, sp its host stack. */
     .globl NAME(k_again_entry)
-NAME(k_again_entry):
-    mov w9, #1
-    strb w9, [x19, #808]
+NAME(k_again_entry):                        /* in_kernel is set already (port.c divert(), or kicked above) */
     msr fpcr, xzr
     mov x0, x19
     mov x29, #0

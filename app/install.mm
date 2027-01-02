@@ -412,7 +412,7 @@ static bool relink(int i) {
     return true;
 }
 
-NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
+static NSString *ready_signed(void (^say)(NSString *), NSString **why) {
     NSFileManager *m = NSFileManager.defaultManager;
     adopt_packs();
     int n = count(data_pack);
@@ -441,7 +441,6 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
     /* a tree laid out by build 8 or older still has resource_schedule_service.cfg's bare hdf_devhost services (pin_auth_host ended with 253) */
     if (int k = layout::drop_bare_devhosts([droidmony_system_folder() stringByAppendingPathComponent:@"files/system/etc/init/resource_schedule_service.cfg"].UTF8String))
         say([NSString stringWithFormat:@"harbor: resource_schedule_service.cfg: %d bare hdf_devhost services taken out (pin_auth_host)", k]);
-    if (debugged()) { say(@"harbor: JIT is on (the process is debugged): the programs are loaded unsigned, from beside the data"); return droidmony_system_folder(); }
     if (access(droidmony_bundle_path().fileSystemRepresentation, W_OK)) {
         /* no Frameworks to put them in: signed where they are, and hope */
         say(@"harbor: the app's folder cannot be written: the programs are signed and loaded beside the system's data");
@@ -592,6 +591,16 @@ NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
     say([NSString stringWithFormat:@"harbor: programs ready in %.1f s", CFAbsoluteTimeGetCurrent() - began]);
     return frameworks();
 }
+/* Signed and loaded from the app's Frameworks, whether the process is debugged (JIT) or not, so that turning JIT on or off changes nothing on
+ * the phone. (Until build 30 a debugged app loaded the packs unsigned, from beside the data: with an iPhone 16's code signing in hardware iOS
+ * runs such pages only where a debugger has prepared each of them.) Only where they cannot be signed at all does JIT stand in for it. */
+NSString *droidmony_ready_programs(void (^say)(NSString *), NSString **why) {
+    if (debugged()) say(@"harbor: JIT is on (the process is debugged): HarmonyOS' programs are signed and loaded just as without it");
+    NSString *r = ready_signed(say, why);
+    if (!r && debugged() && count(data_pack)) { say([NSString stringWithFormat:@"harbor: not loaded signed (%@); JIT is on: loaded from beside the data", *why]); return droidmony_system_folder(); }
+    return r;
+}
+bool droidmony_jit(void) { return debugged(); }
 
 bool droidmony_install(void (^progress)(NSString *title, double share, NSString *detail), NSString **why) {
     NSFileManager *m = NSFileManager.defaultManager;
@@ -641,7 +650,7 @@ bool droidmony_install(void (^progress)(NSString *title, double share, NSString 
     __block NSMutableString *signing = [NSMutableString new];
     void (^say)(NSString *) = ^(NSString *s) { progress(@"Signing HarmonyOS' programs", -1, s); [signing appendFormat:@"%@; ", s]; };
     NSString *problem = nil;
-    if (!debugged()) {
+    {
         NSMutableArray *all = [NSMutableArray new]; for (int k = 0; k < count(data_pack); k++) [all addObject:data_pack(k)];
         problem = sign_files(all, say);       // beside the data too: a clone of a signed pack needs only its signature written anew
         if (problem) say([NSString stringWithFormat:@"not signed now (%@); trying again at the start", problem]);
